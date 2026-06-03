@@ -1,13 +1,23 @@
 // Minimal assertion-based unit tests for the pure logic of the assignment:
-// domain extraction, subpartition hashing, task encode/decode, and the
-// local-file shared-state backend. No network or libcurl involved.
+// domain extraction, subpartition hashing, task encode/decode, shared state,
+// domain-count reduce, job dispatch, line streaming, and merge phase.
 
 #include "domain.hh"
+#include "domain_counts.hh"
+#include "job_queue.hh"
+#include "line_stream.hh"
+#include "query_phases.hh"
 #include "shared_state.hh"
+#include "state_keys.hh"
 #include "task.hh"
 
+#include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <sstream>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 namespace {
 int failures = 0;
@@ -24,22 +34,19 @@ void test_get_domain()
 {
    CHECK( getDomain( "http://smeshariki.ru/page11/num-1" ) == "smeshariki.ru" );
    CHECK( getDomain( "https://go.mail/foo?x=1" ) == "go.mail" );
-   CHECK( getDomain( "http://go.mail" ) == "go.mail" ); // no trailing slash
-   // No protocol -> whole value (matches expected result.txt rows).
+   CHECK( getDomain( "http://go.mail" ) == "go.mail" );
    CHECK( getDomain( "http:%2F%2Fwwww.ukr" ) == "http:%2F%2Fwwww.ukr" );
    CHECK( getDomain( "state=19945206" ) == "state=19945206" );
 }
 
 void test_subpartition_stable_and_in_range()
 {
-   // Same domain always lands in the same bucket; different N still in range.
    for ( size_t n : { 1u, 3u, 16u, 100u } ) {
       auto a = subpartition_of( "yandex.ru", n );
       auto b = subpartition_of( "yandex.ru", n );
       CHECK( a == b );
       CHECK( a < n );
    }
-   // Distinct domains should not all collapse to one bucket (sanity).
    CHECK( subpartition_of( "a.com", 16 ) != subpartition_of( "z.com", 16 )
           || subpartition_of( "b.com", 16 ) != subpartition_of( "y.com", 16 ) );
 }
@@ -58,7 +65,88 @@ void test_task_encode_decode()
    CHECK( mrg->type == TaskType::Merge );
    CHECK( mrg->subpartition == 5 );
 
-   CHECK( !decode_task( "X\t1" ) ); // unknown tag rejected
+   CHECK( !decode_task( "X\t1" ) );
+}
+
+void test_state_keys()
+{
+   CHECK( aggregated_key( 3, 7 ) == "aggregated.3.7" );
+   CHECK( aggregated_prefix( 3 ) == "aggregated.3." );
+   CHECK( top25_key( 3 ) == "top25.3" );
+   CHECK( top_k == 25 );
+}
+
+void test_domain_counts()
+{
+   std::unordered_map<std::string, uint64_t> merged;
+   parse_counts( "a.com\t2\nb.com\t1\n", merged );
+   parse_counts( "a.com\t3\nc.com\t5\n", merged );
+   CHECK( merged["a.com"] == 5 );
+   CHECK( merged["b.com"] == 1 );
+   CHECK( merged["c.com"] == 5 );
+
+   merged["z.com"] = 5;
+   merged["a.com"] = 5;
+   merged["m.com"] = 6;
+   auto top = top_by_count( merged, 2 );
+   CHECK( top.size() == 2 );
+   CHECK( top[0].first == "m.com" && top[0].second == 6 );
+   CHECK( top[1].first == "a.com" && top[1].second == 5 ); // tie-break by domain asc
+
+   const std::vector<std::string> blobs { "x.com\t1\n", "y.com\t2\nx.com\t1\n" };
+   auto merged_top = merge_and_top_k( blobs, 2 );
+   CHECK( merged_top.size() == 2 );
+   CHECK( merged_top[0].first == "x.com" && merged_top[0].second == 2 );
+   CHECK( merged_top[1].first == "y.com" && merged_top[1].second == 2 );
+}
+
+void test_line_stream_chunk_boundaries()
+{
+   std::vector<std::string> lines;
+   const char* data = "row1\npartial";
+   const char* data2 = "_line\nrow3";
+   auto r = for_each_line_from_chunks(
+      [&]( auto&& on_chunk ) {
+         on_chunk( std::string_view { data, std::strlen( data ) } );
+         on_chunk( std::string_view { data2, std::strlen( data2 ) } );
+      },
+      [&]( std::string_view line ) { lines.emplace_back( line ); } );
+   CHECK( static_cast<bool>( r ) );
+   CHECK( lines.size() == 3 );
+   CHECK( lines[0] == "row1" );
+   CHECK( lines[1] == "partial_line" );
+   CHECK( lines[2] == "row3" );
+}
+
+void test_job_queue_barrier()
+{
+   const std::vector<std::string> urls { "u0", "u1" };
+   JobQueue q( urls, 2 );
+
+   CHECK( q.phase() == JobQueue::Phase::Aggregate );
+   auto j0 = q.checkout( 1 );
+   CHECK( j0 && j0->type == TaskType::Aggregate && j0->partition_id == 0 );
+   auto j1 = q.checkout( 2 );
+   CHECK( j1 && j1->partition_id == 1 );
+   CHECK( !q.checkout( 3 ) ); // none left pending, both inflight
+
+   q.complete( 1 );
+   CHECK( q.phase() == JobQueue::Phase::Aggregate );
+   q.complete( 2 );
+   CHECK( q.phase() == JobQueue::Phase::Merge );
+
+   auto m0 = q.checkout( 1 );
+   CHECK( m0 && m0->type == TaskType::Merge && m0->subpartition == 0 );
+   q.reclaim( 1 );
+   auto m1 = q.checkout( 2 );
+   CHECK( m1 && m1->subpartition == 1 ); // reclaimed M0 sits behind pending M1
+   q.complete( 2 );
+
+   auto m0_retry = q.checkout( 1 );
+   CHECK( m0_retry && m0_retry->subpartition == 0 );
+   q.complete( 1 );
+   CHECK( q.phase() == JobQueue::Phase::Done );
+   CHECK( q.done() );
 }
 
 void test_shared_state_round_trip()
@@ -67,31 +155,53 @@ void test_shared_state_round_trip()
    LocalFileSharedState shared( dir.string() );
    CHECK( static_cast<bool>( shared.reset() ) );
 
-   CHECK( static_cast<bool>( shared.put( "aggregated.0.0", "go.mail\t3\n" ) ) );
-   CHECK( static_cast<bool>( shared.put( "aggregated.0.1", "go.mail\t2\nvk.com\t1\n" ) ) );
-   CHECK( static_cast<bool>( shared.put( "aggregated.1.0", "yandex.ru\t5\n" ) ) );
-   CHECK( static_cast<bool>( shared.put( "top25.0", "ignore me\t1\n" ) ) );
+   CHECK( static_cast<bool>( shared.put( aggregated_key( 0, 0 ), "go.mail\t3\n" ) ) );
+   CHECK( static_cast<bool>( shared.put( aggregated_key( 0, 1 ), "go.mail\t2\nvk.com\t1\n" ) ) );
+   CHECK( static_cast<bool>( shared.put( aggregated_key( 1, 0 ), "yandex.ru\t5\n" ) ) );
+   CHECK( static_cast<bool>( shared.put( top25_key( 0 ), "ignore me\t1\n" ) ) );
 
-   auto blob = shared.get( "aggregated.0.0" );
+   auto blob = shared.get( aggregated_key( 0, 0 ) );
    CHECK( static_cast<bool>( blob ) );
    CHECK( *blob == "go.mail\t3\n" );
 
-   auto keys0 = shared.list( "aggregated.0." );
+   auto keys0 = shared.list( aggregated_prefix( 0 ) );
    CHECK( static_cast<bool>( keys0 ) );
-   CHECK( keys0->size() == 2 ); // does not match aggregated.1.* or top25.*
+   CHECK( keys0->size() == 2 );
 
    auto keys_all = shared.list( "aggregated." );
    CHECK( static_cast<bool>( keys_all ) );
    CHECK( keys_all->size() == 3 );
 
-   // Missing key is an error, not an exception.
    CHECK( !shared.get( "does.not.exist" ) );
 
-   // reset() clears stale state.
    CHECK( static_cast<bool>( shared.reset() ) );
    auto after = shared.list( "aggregated." );
    CHECK( static_cast<bool>( after ) );
    CHECK( after->empty() );
+
+   std::error_code ec;
+   std::filesystem::remove_all( dir, ec );
+}
+
+void test_run_merge()
+{
+   const auto dir = std::filesystem::temp_directory_path() / "cbdp_unit_test_merge";
+   LocalFileSharedState shared( dir.string() );
+   CHECK( static_cast<bool>( shared.reset() ) );
+
+   CHECK( static_cast<bool>( shared.put( aggregated_key( 2, 0 ), "a.com\t1\nb.com\t2\n" ) ) );
+   CHECK( static_cast<bool>( shared.put( aggregated_key( 2, 1 ), "a.com\t3\nc.com\t5\n" ) ) );
+
+   Task task;
+   task.type = TaskType::Merge;
+   task.subpartition = 2;
+   auto r = run_merge( shared, task );
+   CHECK( static_cast<bool>( r ) );
+   CHECK( *r == 3 );
+
+   auto top = shared.get( top25_key( 2 ) );
+   CHECK( static_cast<bool>( top ) );
+   CHECK( *top == "c.com\t5\na.com\t4\nb.com\t2\n" );
 
    std::error_code ec;
    std::filesystem::remove_all( dir, ec );
@@ -104,7 +214,12 @@ int main()
    test_get_domain();
    test_subpartition_stable_and_in_range();
    test_task_encode_decode();
+   test_state_keys();
+   test_domain_counts();
+   test_line_stream_chunk_boundaries();
+   test_job_queue_barrier();
    test_shared_state_round_trip();
+   test_run_merge();
 
    if ( failures == 0 ) {
       std::cout << "all unit tests passed" << std::endl;

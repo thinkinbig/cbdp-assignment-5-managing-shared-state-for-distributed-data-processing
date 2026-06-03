@@ -1,30 +1,25 @@
 #include "CurlEasyPtr.h"
 #include "address.hh"
 #include "eventloop.hh"
+#include "job_queue.hh"
+#include "query_phases.hh"
 #include "result.hh"
 #include "shared_state.hh"
 #include "socket.hh"
 #include "task.hh"
 #include "wire_format.hh"
 
-#include <algorithm>
-#include <charconv>
 #include <cctype>
-#include <chrono>
-#include <cstdint>
 #include <cstdlib>
-#include <deque>
 #include <iostream>
 #include <optional>
 #include <string>
-#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 namespace {
 
-constexpr size_t top_k = 25;
 constexpr size_t default_subpartitions = 16;
 
 /// Strip CRLF and surrounding whitespace so libcurl never sees a blank line.
@@ -35,91 +30,19 @@ void sanitize_line( std::string& line )
    while ( !line.empty() && std::isspace( static_cast<unsigned char>( line.back() ) ) ) line.pop_back();
 }
 
+[[nodiscard]] std::string encode_task( const Task& task )
+{
+   if ( task.type == TaskType::Aggregate ) {
+      return encode_aggregate( task.partition_id, task.num_subpartitions, task.url );
+   }
+   return encode_merge( task.subpartition );
+}
+
 struct WorkerState
 {
    TCPSocket sock;
    EventLoop::RuleHandle rule;
    LengthPrefixDecoder inbound {};
-};
-
-/// Two-phase job dispatch with a barrier between phases.
-///
-/// Phase Aggregate: one job per input partition (`A\t<part>\t<N>\t<url>`).
-/// All aggregation must finish before any merge starts, otherwise a merge could
-/// read an incomplete set of `aggregated.<k>.*` blobs.
-/// Phase Merge: one job per subpartition (`M\t<k>`).
-class JobQueue
-{
-public:
-   enum class Phase
-   {
-      Aggregate,
-      Merge,
-      Done
-   };
-
-   JobQueue( const std::vector<std::string>& urls, size_t num_subpartitions ) : num_subpartitions_( num_subpartitions )
-   {
-      for ( size_t i = 0; i < urls.size(); ++i ) {
-         pending_.push_back( encode_aggregate( i, num_subpartitions, urls[i] ) );
-      }
-   }
-
-   [[nodiscard]] Phase phase() const noexcept { return phase_; }
-   [[nodiscard]] bool done() const noexcept { return phase_ == Phase::Done; }
-
-   /// Hand the next job for the current phase to \p fd, or nullopt if the phase
-   /// has no pending work yet (worker should idle until the barrier opens).
-   [[nodiscard]] std::optional<std::string> checkout( int fd )
-   {
-      if ( pending_.empty() ) return std::nullopt;
-      auto job = std::move( pending_.front() );
-      pending_.pop_front();
-      inflight_.insert_or_assign( fd, job );
-      return job;
-   }
-
-   /// A worker completed its job; advance the phase if this drained it.
-   void complete( int fd )
-   {
-      inflight_.erase( fd );
-      maybe_advance();
-   }
-
-   /// A worker vanished or a send failed: requeue its in-flight job (the work is
-   /// idempotent, so a retry simply overwrites the same shared-state blobs).
-   void reclaim( int fd )
-   {
-      if ( auto it = inflight_.find( fd ); it != inflight_.end() ) {
-         pending_.push_back( std::move( it->second ) );
-         inflight_.erase( it );
-      }
-   }
-
-private:
-   void maybe_advance()
-   {
-      if ( !pending_.empty() || !inflight_.empty() ) return;
-      using ms = std::chrono::duration<double, std::milli>;
-      const auto now = std::chrono::steady_clock::now();
-      if ( phase_ == Phase::Aggregate ) {
-         phase_ = Phase::Merge;
-         for ( size_t k = 0; k < num_subpartitions_; ++k ) pending_.push_back( encode_merge( k ) );
-         std::cerr << "aggregate phase: " << ms( now - start_ ).count() << " ms; starting merge of "
-                   << num_subpartitions_ << " subpartitions" << std::endl;
-      } else if ( phase_ == Phase::Merge ) {
-         phase_ = Phase::Done;
-         std::cerr << "merge phase: " << ms( now - merge_start_ ).count() << " ms" << std::endl;
-      }
-      merge_start_ = now;
-   }
-
-   std::chrono::steady_clock::time_point start_ = std::chrono::steady_clock::now();
-   std::chrono::steady_clock::time_point merge_start_ = start_;
-   size_t num_subpartitions_;
-   Phase phase_ = Phase::Aggregate;
-   std::deque<std::string> pending_;
-   std::unordered_map<int, std::string> inflight_;
 };
 
 class Coordinator
@@ -149,8 +72,6 @@ public:
    }
 
 private:
-   /// Send the next job to \p fd, or remember it as idle if the current phase
-   /// has nothing pending (it will be woken when the next phase opens).
    void try_send( int fd )
    {
       auto job = jobs_.checkout( fd );
@@ -160,7 +81,8 @@ private:
       }
       idle_.erase( fd );
       auto& ws = workers_.at( fd );
-      if ( auto r = write_length_prefixed( ws.sock, std::string_view { *job } ); !r ) {
+      const std::string payload = encode_task( *job );
+      if ( auto r = write_length_prefixed( ws.sock, std::string_view { payload } ); !r ) {
          std::cerr << "send(" << r.error().kind_str() << "): " << r.error().message << std::endl;
          jobs_.reclaim( fd );
          ws.rule.cancel();
@@ -198,7 +120,12 @@ private:
 
          const auto phase_before = jobs_.phase();
          jobs_.complete( fd );
-         if ( jobs_.phase() != phase_before ) wake_idle(); // barrier opened: dispatch waiters
+         if ( jobs_.phase() != phase_before ) {
+            if ( jobs_.phase() == JobQueue::Phase::Merge ) {
+               std::cerr << "all partitions aggregated; starting merge phase" << std::endl;
+            }
+            wake_idle();
+         }
          try_send( fd );
       }
    }
@@ -208,7 +135,7 @@ private:
       jobs_.reclaim( fd );
       idle_.erase( fd );
       workers_.erase( fd );
-      wake_idle(); // reclaimed job may now be assignable to an idle worker
+      wake_idle();
    }
 
    EventLoop& loop_;
@@ -217,44 +144,6 @@ private:
    std::unordered_map<int, WorkerState> workers_;
    std::unordered_set<int> idle_;
 };
-
-/// Read every `top25.<k>` blob, merge, and print the overall top 25 to stdout.
-[[nodiscard]] Result<> print_overall_top25( SharedState& shared, size_t num_subpartitions )
-{
-   std::vector<std::pair<std::string, uint64_t>> all;
-   for ( size_t k = 0; k < num_subpartitions; ++k ) {
-      auto blob = shared.get( "top25." + std::to_string( k ) );
-      if ( !blob ) return Err( std::move( blob ).error() );
-      std::string_view rest { *blob };
-      while ( !rest.empty() ) {
-         const auto nl = rest.find( '\n' );
-         const std::string_view line = ( nl == std::string_view::npos ) ? rest : rest.substr( 0, nl );
-         rest.remove_prefix( line.size() + ( nl == std::string_view::npos ? 0 : 1 ) );
-         if ( line.empty() ) continue;
-         const auto tab = line.find( '\t' );
-         if ( tab == std::string_view::npos ) continue;
-         uint64_t count = 0;
-         const auto digits = line.substr( tab + 1 );
-         std::from_chars( digits.data(), digits.data() + digits.size(), count );
-         all.emplace_back( std::string( line.substr( 0, tab ) ), count );
-      }
-   }
-
-   const auto cmp = []( const auto& a, const auto& b ) {
-      if ( a.second != b.second ) return a.second > b.second;
-      return a.first < b.first;
-   };
-   if ( all.size() > top_k ) {
-      std::partial_sort( all.begin(), all.begin() + static_cast<std::ptrdiff_t>( top_k ), all.end(), cmp );
-      all.resize( top_k );
-   } else {
-      std::sort( all.begin(), all.end(), cmp );
-   }
-   for ( const auto& [domain, count] : all ) {
-      std::cout << domain << ' ' << count << '\n';
-   }
-   return {};
-}
 
 } // namespace
 
@@ -295,7 +184,6 @@ int main( int argc, char* argv[] )
       return 1;
    }
 
-   // Fresh shared state for this run (mirrors recreating an Azure container).
    LocalFileSharedState shared( shared_state_dir() );
    if ( auto r = shared.reset(); !r ) {
       std::cerr << "shared-state reset(" << r.error().kind_str() << "): " << r.error().message << std::endl;

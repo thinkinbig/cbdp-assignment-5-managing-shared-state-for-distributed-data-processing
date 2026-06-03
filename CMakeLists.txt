@@ -21,6 +21,8 @@ add_subdirectory(util)
 add_executable(coordinator
         coordinator.cpp
         CurlEasyPtr.cpp
+        query_phases.cc
+        query_aggregate.cc
         shared_state.cc)
 target_include_directories(coordinator PUBLIC util)
 target_link_libraries(coordinator PUBLIC CURL::libcurl util_debug)
@@ -28,6 +30,8 @@ target_link_libraries(coordinator PUBLIC CURL::libcurl util_debug)
 add_executable(worker
         worker.cpp
         CurlEasyPtr.cpp
+        query_phases.cc
+        query_aggregate.cc
         shared_state.cc)
 target_include_directories(worker PUBLIC util)
 target_link_libraries(worker PUBLIC CURL::libcurl util_debug)
@@ -37,6 +41,7 @@ target_link_libraries(worker PUBLIC CURL::libcurl util_debug)
 enable_testing()
 add_executable(unit_tests
         tests/unit_tests.cc
+        query_phases.cc
         shared_state.cc)
 target_include_directories(unit_tests PUBLIC util .)
 add_test(NAME unit_tests COMMAND unit_tests)
