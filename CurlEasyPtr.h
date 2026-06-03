@@ -1,7 +1,9 @@
 #ifndef CBDP_CURLEASYPTR_H
 #define CBDP_CURLEASYPTR_H
 
+#include <functional>
 #include <string>
+#include <string_view>
 
 using CURL = void;
 
@@ -39,6 +41,11 @@ class CurlEasyPtr {
    void setUrl(std::string s);
    /// Download the specified URL to an in-memory stringstream
    std::stringstream performToStringStream();
+
+   /// Download the specified URL, invoking \p onData with each received chunk as
+   /// it arrives (no full-file buffering). Chunk boundaries are arbitrary, so
+   /// callers must handle records that span chunks.
+   void performStreaming(const std::function<void(std::string_view)>& onData);
 };
 
 #endif

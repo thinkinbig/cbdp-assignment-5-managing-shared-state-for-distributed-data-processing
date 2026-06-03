@@ -1,2 +1,6 @@
 filelist.csv
 *.*.csv
+/build/
+/build-release/
+.cache/
+.DS_Store

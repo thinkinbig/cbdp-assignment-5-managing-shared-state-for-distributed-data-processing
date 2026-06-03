@@ -1,23 +1,42 @@
 cmake_minimum_required(VERSION 3.16)
 project(cbdp)
 
-set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} "${CMAKE_SOURCE_DIR}/cmake/")
-include("${CMAKE_SOURCE_DIR}/cmake/azure-storage-lite.cmake")
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-set(CMAKE_CXX_STANDARD 20)
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -Wextra -Wconversion -Werror -fsanitize=address")
+# Default to a sanitized debug build; use -DCMAKE_BUILD_TYPE=Release for
+# performance measurements (AddressSanitizer makes timing meaningless).
+if(NOT CMAKE_BUILD_TYPE)
+   set(CMAKE_BUILD_TYPE Debug)
+endif()
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -Wextra -Wconversion -Werror")
+set(CMAKE_CXX_FLAGS_DEBUG "-g -O0 -fsanitize=address")
+set(CMAKE_CXX_FLAGS_RELEASE "-O2 -DNDEBUG")
 
 find_package(CURL REQUIRED)
+
+add_subdirectory(util)
 
 add_executable(coordinator
         coordinator.cpp
         CurlEasyPtr.cpp
-        AzureBlobClient.cpp AzureBlobClient.h)
-target_link_libraries(coordinator PUBLIC CURL::libcurl azure-storage-lite)
+        shared_state.cc)
+target_include_directories(coordinator PUBLIC util)
+target_link_libraries(coordinator PUBLIC CURL::libcurl util_debug)
 
 add_executable(worker
         worker.cpp
         CurlEasyPtr.cpp
-        AzureBlobClient.cpp AzureBlobClient.h)
-target_link_libraries(worker PUBLIC CURL::libcurl azure-storage-lite)
+        shared_state.cc)
+target_include_directories(worker PUBLIC util)
+target_link_libraries(worker PUBLIC CURL::libcurl util_debug)
 
+# Unit tests for the pure logic (domain extraction, hashing, shared state,
+# task encoding). No network or curl involved.
+enable_testing()
+add_executable(unit_tests
+        tests/unit_tests.cc
+        shared_state.cc)
+target_include_directories(unit_tests PUBLIC util .)
+add_test(NAME unit_tests COMMAND unit_tests)
