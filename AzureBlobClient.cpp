@@ -31,6 +31,19 @@ void AzureBlobClient::createContainer(std::string containerName)
    this->containerName = std::move(containerName);
 }
 
+void AzureBlobClient::ensureContainer(std::string containerName)
+// Create the container if it does not already exist (idempotent)
+{
+   auto containerRequest = client.create_container(containerName).get();
+   if (!containerRequest.success()) {
+      const auto& error = containerRequest.error();
+      // "Container already exists" is fine — we just want to use it.
+      if (error.code != "409" && error.code_name != "ContainerAlreadyExists")
+         throw std::runtime_error("Azure ensure container failed: " + formatError(error));
+   }
+   this->containerName = std::move(containerName);
+}
+
 void AzureBlobClient::deleteContainer()
 // Delete the container that stored all blobs
 {
@@ -38,6 +51,14 @@ void AzureBlobClient::deleteContainer()
    if (!deleteRequest.success())
       throw std::runtime_error("Azure delete container failed: " + formatError(deleteRequest.error()));
    this->containerName = {};
+}
+
+void AzureBlobClient::deleteBlob(const std::string& blobName)
+// Delete a single blob from the current container
+{
+   auto deleteRequest = client.delete_blob(containerName, blobName).get();
+   if (!deleteRequest.success())
+      throw std::runtime_error("Azure delete blob failed: " + formatError(deleteRequest.error()));
 }
 
 void AzureBlobClient::uploadStringStream(const std::string& blobName, std::stringstream& stream)

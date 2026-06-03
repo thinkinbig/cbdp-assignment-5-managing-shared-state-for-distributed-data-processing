@@ -184,8 +184,8 @@ int main( int argc, char* argv[] )
       return 1;
    }
 
-   LocalFileSharedState shared( shared_state_dir() );
-   if ( auto r = shared.reset(); !r ) {
+   auto shared = make_shared_state();
+   if ( auto r = shared->reset(); !r ) {
       std::cerr << "shared-state reset(" << r.error().kind_str() << "): " << r.error().message << std::endl;
       return 1;
    }
@@ -218,7 +218,7 @@ int main( int argc, char* argv[] )
       return 1;
    }
 
-   if ( auto r = print_overall_top25( shared, num_subpartitions ); !r ) {
+   if ( auto r = print_overall_top25( *shared, num_subpartitions ); !r ) {
       std::cerr << "collect results(" << r.error().kind_str() << "): " << r.error().message << std::endl;
       return 1;
    }

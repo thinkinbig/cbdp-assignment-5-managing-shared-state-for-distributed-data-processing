@@ -16,25 +16,36 @@ set(CMAKE_CXX_FLAGS_RELEASE "-O2 -DNDEBUG")
 
 find_package(CURL REQUIRED)
 
+set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} "${CMAKE_SOURCE_DIR}/cmake/")
+include("${CMAKE_SOURCE_DIR}/cmake/azure-storage-lite.cmake")
+
 add_subdirectory(util)
+
+# Azure-blob shared-state backend, compiled into the networked binaries only
+# (unit tests use the local-file backend and stay free of the Azure dependency).
+set(AZURE_BACKEND_SOURCES
+        AzureBlobClient.cpp
+        azure_shared_state.cc)
 
 add_executable(coordinator
         coordinator.cpp
         CurlEasyPtr.cpp
         query_phases.cc
         query_aggregate.cc
-        shared_state.cc)
+        shared_state.cc
+        ${AZURE_BACKEND_SOURCES})
 target_include_directories(coordinator PUBLIC util)
-target_link_libraries(coordinator PUBLIC CURL::libcurl util_debug)
+target_link_libraries(coordinator PUBLIC CURL::libcurl util_debug azure-storage-lite)
 
 add_executable(worker
         worker.cpp
         CurlEasyPtr.cpp
         query_phases.cc
         query_aggregate.cc
-        shared_state.cc)
+        shared_state.cc
+        ${AZURE_BACKEND_SOURCES})
 target_include_directories(worker PUBLIC util)
-target_link_libraries(worker PUBLIC CURL::libcurl util_debug)
+target_link_libraries(worker PUBLIC CURL::libcurl util_debug azure-storage-lite)
 
 # Unit tests for the pure logic (domain extraction, hashing, shared state,
 # task encoding). No network or curl involved.

@@ -2,6 +2,7 @@
 
 #include "result.hh"
 
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -18,6 +19,10 @@ class SharedState
 {
 public:
    virtual ~SharedState() = default;
+
+   /// Prepare a fresh, empty state for a new run (coordinator calls this once
+   /// before dispatching work). Idempotent for workers' purposes.
+   [[nodiscard]] virtual Result<> reset() = 0;
 
    /// Overwrite the blob at \p key with \p data (created if absent).
    [[nodiscard]] virtual Result<> put( const std::string& key, std::string_view data ) = 0;
@@ -40,7 +45,7 @@ public:
 
    /// Create the directory if missing and remove any stale intermediate files
    /// from a previous run (mirrors recreating a fresh Azure container).
-   [[nodiscard]] Result<> reset();
+   [[nodiscard]] Result<> reset() override;
 
    [[nodiscard]] Result<> put( const std::string& key, std::string_view data ) override;
    [[nodiscard]] Result<std::string> get( const std::string& key ) override;
@@ -51,3 +56,9 @@ public:
 /// `CBDP_SHARED_DIR` environment variable (default: `./shared_state`). Both
 /// processes must agree, which on a single machine they do via this default.
 [[nodiscard]] std::string shared_state_dir();
+
+/// Build the shared-state backend for this process. If `CBDP_AZURE_ACCOUNT` and
+/// `CBDP_AZURE_TOKEN` are set, returns an Azure-blob backend (container from
+/// `CBDP_AZURE_CONTAINER`, default `cbdp-assignment-5`); otherwise the local-file
+/// backend. Coordinator and workers must agree, which they do via the same env.
+[[nodiscard]] std::unique_ptr<SharedState> make_shared_state();

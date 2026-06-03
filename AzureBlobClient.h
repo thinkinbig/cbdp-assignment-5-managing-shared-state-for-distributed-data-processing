@@ -28,9 +28,20 @@ class AzureBlobClient {
 
    /// Create a container that stores all blobs
    void createContainer(std::string containerName);
-   
+
+   /// Create the container if it does not already exist (idempotent), and select
+   /// it for subsequent operations.
+   void ensureContainer(std::string containerName);
+
+   /// Select an existing container for subsequent operations without creating it
+   /// (no network call). Used by workers, since the coordinator creates it.
+   void useContainer(std::string name) { containerName = std::move(name); }
+
    /// Delete the container that stored all blobs
    void deleteContainer();
+
+   /// Delete a single blob from the current container
+   void deleteBlob(const std::string& blobName);
 
    /// Write a string stream to a blob
    void uploadStringStream(const std::string& blobName, std::stringstream& stream);

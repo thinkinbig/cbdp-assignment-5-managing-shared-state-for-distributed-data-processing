@@ -75,7 +75,7 @@ int main( int argc, char* argv[] )
    }
 
    const Address coordinator_addr( argv[1], argv[2] );
-   LocalFileSharedState shared( shared_state_dir() );
+   auto shared = make_shared_state();
 
    auto curl_setup = CurlGlobalSetup();
    auto curl = CurlEasyPtr::easyInit();
@@ -93,7 +93,7 @@ int main( int argc, char* argv[] )
       }
       ever_connected = true;
       attempt = 0; // a successful connection resets the retry budget
-      assignment_loop( *sock, curl, shared );
+      assignment_loop( *sock, curl, *shared );
    }
 
    return 0;
