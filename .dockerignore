@@ -1,0 +1,6 @@
+.git
+.cache
+build/
+build-release/
+cmake-build-debug/
+docker-build/

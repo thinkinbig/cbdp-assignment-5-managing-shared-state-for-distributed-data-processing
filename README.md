@@ -53,15 +53,10 @@ To test data stored in shared state locally, you can use files on your file syst
 To share state in Azure, you can use the [Azure Storage Library](https://github.com/Azure/azure-storage-cpplite).
 Our scaffold includes a small example how to use the Azure blob storage (similar to S3).
 
-For Azure storage, you also need
-to [create a storage account](https://learn.microsoft.com/en-us/azure/storage/common/storage-account-create?tabs=azure-cli):
-
-```
-az storage account create --name "cbdp$RANDOM" --resource-group cbdp-resourcegroup --location westeurope
-```
-
-You will also need to add the `Storage Blob Data Contributor` role assignment to that storage account through the Azure
-web interface.
+For Azure storage (shared state between workers), follow **[AZURE_TUTORIAL.md](AZURE_TUTORIAL.md) Section 2**:
+register the `Microsoft.Storage` provider, create a storage account in an **allowed region** for your
+student subscription (often `swedencentral`, not `westeurope`), and assign yourself **Storage Blob Data Contributor**.
+Set `CBDP_AZURE_ACCOUNT` and `CBDP_AZURE_TOKEN` on both coordinator and workers.
 
 ## Execution
 
@@ -71,12 +66,13 @@ Install dependencies. Slightly more due than last time due to the Azure library.
 sudo apt install cmake g++ libcurl4-openssl-dev libssl-dev uuid-dev
 ```
 
-In order to run the example we give you in the coordinator, add your storage account name and token in lines 33-34. 
+Runtime backend is selected by environment variables (no code edits needed). Access token:
 
-To create an access token, use: 
 ```
-az account get-access-token --resource https://storage.azure.com/ -o tsv --query accessToken
+export CBDP_AZURE_TOKEN=$(az account get-access-token --resource https://storage.azure.com/ -o tsv --query accessToken)
 ```
+
+See [AZURE_TUTORIAL.md](AZURE_TUTORIAL.md) for the full local and Container Instance workflow.
  
 ## Submission:
 You can submit everything via GitLab.
