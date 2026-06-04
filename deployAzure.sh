@@ -303,23 +303,8 @@ push_images() {
    docker push "$REGISTRY/cbdp_worker:latest"
 }
 
-wait_for_coordinator_ip() {
-   local ip=""
-   for _ in $(seq 1 60); do
-      ip="$(az container show -g "$RESOURCE_GROUP" -n coordinator \
-         --query ipAddress.ip -o tsv 2>/dev/null || true)"
-      if [[ -n "$ip" && "$ip" != "null" ]]; then
-         echo "$ip"
-         return 0
-      fi
-      sleep 2
-   done
-   echo "coordinator IP not available after 120s" >&2
-   return 1
-}
-
 deploy_containers() {
-   local acr_pass coord_ip i
+   local acr_pass i coord_dns_label coord_fqdn
    acr_pass="$(acr_password)"
    export CBDP_AZURE_ACCOUNT CBDP_AZURE_CONTAINER
    export CBDP_AZURE_TOKEN
@@ -349,7 +334,16 @@ deploy_containers() {
 
    delete_containers
 
-   echo "Creating coordinator on Azure ($AZ_LOCATION) ..."
+   # Give the coordinator a deterministic DNS name so workers can target it
+   # without first querying its IP. This lets us create the coordinator and the
+   # workers *concurrently* instead of waiting for the coordinator's IP — the two
+   # container cold-starts (~30 s each on ACI) then overlap rather than add up.
+   # Workers retry-connect by name until the coordinator is up (see worker.cpp).
+   coord_dns_label="${CBDP_DNS_LABEL:-cbdp-coord-$RANDOM$RANDOM}"
+   coord_fqdn="${coord_dns_label}.${AZ_LOCATION}.azurecontainer.io"
+   echo "Coordinator FQDN: $coord_fqdn"
+
+   echo "Creating coordinator + $WORKERS worker(s) on Azure ($AZ_LOCATION), in parallel ..."
    az container create -g "$RESOURCE_GROUP" --location "$AZ_LOCATION" \
       --name coordinator \
       --image "$REGISTRY/cbdp_coordinator:latest" \
@@ -361,6 +355,7 @@ deploy_containers() {
       --cpu 2 --memory 2 \
       --ip-address Public \
       --ports 4242 \
+      --dns-name-label "$coord_dns_label" \
       --environment-variables \
          CBDP_FILELIST_URL="$FILELIST_URL" \
          CBDP_SUBPARTITIONS="$SUBPARTITIONS" \
@@ -368,12 +363,8 @@ deploy_containers() {
          CBDP_AZURE_TOKEN="$CBDP_AZURE_TOKEN" \
          CBDP_AZURE_CONTAINER="$CBDP_AZURE_CONTAINER" \
          CBDP_STATS="${CBDP_STATS:-}" \
-      -o none
+      -o none &
 
-   coord_ip="$(wait_for_coordinator_ip)"
-   echo "Coordinator IP: $coord_ip"
-
-   echo "Creating $WORKERS worker(s) on Azure ..."
    for i in $(seq 1 "$WORKERS"); do
       az container create -g "$RESOURCE_GROUP" --location "$AZ_LOCATION" \
          --name "worker$i" \
@@ -385,7 +376,7 @@ deploy_containers() {
          --restart-policy Never \
          --cpu 1 --memory 1 \
          --environment-variables \
-            CBDP_COORDINATOR="$coord_ip" \
+            CBDP_COORDINATOR="$coord_fqdn" \
             CBDP_AZURE_ACCOUNT="$CBDP_AZURE_ACCOUNT" \
             CBDP_AZURE_TOKEN="$CBDP_AZURE_TOKEN" \
             CBDP_AZURE_CONTAINER="$CBDP_AZURE_CONTAINER" \
@@ -394,7 +385,7 @@ deploy_containers() {
    done
    wait
 
-   echo "Deployed. Coordinator listens on $coord_ip:4242"
+   echo "Deployed. Coordinator listens on $coord_fqdn:4242"
 }
 
 require_tools

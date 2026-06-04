@@ -128,7 +128,8 @@ int main( int argc, char* argv[] )
       return 1;
    }
 
-   const Address coordinator_addr( argv[1], argv[2] );
+   const std::string coord_host = argv[1];
+   const std::string coord_port = argv[2];
    auto shared = make_shared_state();
    // Pay the backend's one-time connection warm-up now, off the critical path,
    // so the first aggregate task's blob write is fast like all the others
@@ -140,21 +141,35 @@ int main( int argc, char* argv[] )
    auto curl_setup = CurlGlobalSetup();
    auto curl = CurlEasyPtr::easyInit();
 
-   static constexpr int max_reconnects = 3;
+   // Resolve + connect, tolerating the coordinator not being up yet. With the
+   // containers created in parallel (deployAzure.sh DNS-name mode), a worker can
+   // boot before the coordinator's DNS record is published or before it is
+   // listening — so Address() (which resolves at construction) may throw and the
+   // connect may be refused for tens of seconds. The first connect is therefore
+   // patient; reconnects after a drop are short, since a closed connection almost
+   // always means the run is over (avoids lingering for minutes on a dead host).
+   const auto connect_to_coordinator = [&]( std::chrono::seconds budget ) -> std::optional<TCPSocket> {
+      const auto deadline = std::chrono::steady_clock::now() + budget;
+      do {
+         try {
+            const Address addr( coord_host, coord_port );
+            if ( auto sock = tcp_connect_with_retries( addr, 1 ) ) return sock;
+         } catch ( const std::exception& ) {
+            // DNS not resolvable yet — fall through to the backoff and retry.
+         }
+         std::this_thread::sleep_for( std::chrono::milliseconds( 500 ) );
+      } while ( std::chrono::steady_clock::now() < deadline );
+      return std::nullopt;
+   };
+
    bool ever_connected = false;
-   for ( int attempt = 0; attempt < max_reconnects; ++attempt ) {
-      if ( attempt > 0 ) {
-         std::this_thread::sleep_for( std::chrono::milliseconds( std::min( 100 * ( 1 << attempt ), 30000 ) ) );
-      }
-      auto sock = tcp_connect_with_retries( coordinator_addr, 3 );
-      if ( !sock ) {
-         if ( !ever_connected ) std::cerr << "connect() failed, coordinator unreachable" << std::endl;
-         break;
-      }
+   auto sock = connect_to_coordinator( std::chrono::seconds { 120 } );
+   while ( sock ) {
       ever_connected = true;
-      attempt = 0; // a successful connection resets the retry budget
       assignment_loop( *sock, curl, *shared );
+      sock = connect_to_coordinator( std::chrono::seconds { 3 } );
    }
+   if ( !ever_connected ) std::cerr << "connect() failed, coordinator unreachable" << std::endl;
 
    return 0;
 }

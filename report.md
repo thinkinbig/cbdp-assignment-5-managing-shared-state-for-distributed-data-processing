@@ -264,6 +264,30 @@ pre-pulled image, or a warm worker pool.
 Top domains (`go.mail 1050248`, `smeshariki.ru 811723`, `yandex.ru 565057`, …) match
 `result.txt` byte-for-byte.
 
+### (vi) Load balancing: dynamic pull scheduling
+
+We do **not** statically assign partitions to workers. The coordinator holds one central
+work queue (`JobQueue`) and a worker is handed its next task **only when it reports the previous
+one done** (`checkout` on completion). Idle workers therefore pull work on demand: a fast worker
+drains more jobs, a slow or late one fewer, and a stuck/killed one's job is reclaimed and
+re-dispatched. This is **demand-driven self-scheduling (a master–worker task farm) — the
+centralized cousin of work-stealing**: it shares work-stealing's load-balancing principle
+(idle workers acquire work, so skew is absorbed automatically) but the mechanism is a single
+pull queue, not per-worker deques with peer-to-peer stealing. Classic work-stealing decentralizes
+precisely to avoid contention on a shared queue; here there are only a handful of workers over
+TCP and the bottleneck is container cold-start, so a central queue has no contention to speak of
+and is the simpler, fitter choice.
+
+This matters because the clickbench domain distribution is **highly skewed**, so any *static*
+hash/range assignment of partitions to workers would leave some workers overloaded and others
+idle, and could not adapt to workers that join late or die — exactly the cases the pull queue
+handles for free. The residual imbalance we do see (partitions split 15/19/25/41 in §1(i)) is
+**not** a balancing-algorithm deficiency but a connect-order effect: the worker that connects
+first, during the ~2.7 s arrival window, grabs more jobs while the others are still booting. It
+costs ~2 s on a 39 s, cold-start-dominated run, so we deliberately leave it: finer task
+granularity or a quorum-before-dispatch wait would trade it for object-overhead or idle waiting
+with no net gain (cf. §2(ii)).
+
 ---
 
 ## Section 3: Notes
