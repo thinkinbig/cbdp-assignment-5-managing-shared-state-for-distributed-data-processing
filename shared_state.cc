@@ -1,18 +1,36 @@
 #include "shared_state.hh"
 
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
+#include <unistd.h>
 
 namespace fs = std::filesystem;
+
+SharedState::~SharedState()
+{
+   const char* on = std::getenv( "CBDP_STATS" );
+   if ( !on || !*on ) return;
+   const auto line = [pid = getpid()]( const char* name, const OpStats& st ) {
+      if ( st.count == 0 ) return;
+      std::fprintf( stderr, "[stats pid=%d] %-5s %6llu ops  %8.3f s total  %7.2f ms/op\n", pid, name,
+                    static_cast<unsigned long long>( st.count ), st.total_s,
+                    1000.0 * st.total_s / static_cast<double>( st.count ) );
+   };
+   line( "reset", reset_stats_ );
+   line( "put", put_stats_ );
+   line( "get", get_stats_ );
+   line( "list", list_stats_ );
+}
 
 LocalFileSharedState::LocalFileSharedState( std::string dir ) : dir_( std::move( dir ) ) {}
 
 Result<> LocalFileSharedState::reset()
 {
-   return try_io( [&] {
+   return time_op( reset_stats_, [&] {
       std::error_code ec;
       fs::remove_all( dir_, ec );
       fs::create_directories( dir_, ec );
@@ -22,7 +40,7 @@ Result<> LocalFileSharedState::reset()
 
 Result<> LocalFileSharedState::put( const std::string& key, std::string_view data )
 {
-   return try_io( [&] {
+   return time_op( put_stats_, [&] {
       // Write to a temp file then rename, so readers never observe a partial blob.
       const auto path = fs::path( dir_ ) / key;
       const auto tmp = fs::path( dir_ ) / ( key + ".tmp" );
@@ -37,7 +55,7 @@ Result<> LocalFileSharedState::put( const std::string& key, std::string_view dat
 
 Result<std::string> LocalFileSharedState::get( const std::string& key )
 {
-   return try_io( [&] {
+   return time_op( get_stats_, [&] {
       const auto path = fs::path( dir_ ) / key;
       std::ifstream in( path, std::ios::binary );
       if ( !in ) throw std::runtime_error( "shared-state key not found: '" + key + "'" );
@@ -49,7 +67,7 @@ Result<std::string> LocalFileSharedState::get( const std::string& key )
 
 Result<std::vector<std::string>> LocalFileSharedState::list( const std::string& prefix )
 {
-   return try_io( [&] {
+   return time_op( list_stats_, [&] {
       std::vector<std::string> keys;
       for ( const auto& entry : fs::directory_iterator( dir_ ) ) {
          if ( !entry.is_regular_file() ) continue;

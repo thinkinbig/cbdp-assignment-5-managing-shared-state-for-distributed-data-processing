@@ -15,6 +15,7 @@ set(CMAKE_CXX_FLAGS_DEBUG "-g -O0 -fsanitize=address")
 set(CMAKE_CXX_FLAGS_RELEASE "-O2 -DNDEBUG")
 
 find_package(CURL REQUIRED)
+find_package(Threads REQUIRED)
 
 set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} "${CMAKE_SOURCE_DIR}/cmake/")
 include("${CMAKE_SOURCE_DIR}/cmake/azure-storage-lite.cmake")
@@ -35,7 +36,7 @@ add_executable(coordinator
         shared_state.cc
         ${AZURE_BACKEND_SOURCES})
 target_include_directories(coordinator PUBLIC util)
-target_link_libraries(coordinator PUBLIC CURL::libcurl util_debug azure-storage-lite)
+target_link_libraries(coordinator PUBLIC CURL::libcurl util_debug azure-storage-lite Threads::Threads)
 
 add_executable(worker
         worker.cpp
@@ -45,7 +46,7 @@ add_executable(worker
         shared_state.cc
         ${AZURE_BACKEND_SOURCES})
 target_include_directories(worker PUBLIC util)
-target_link_libraries(worker PUBLIC CURL::libcurl util_debug azure-storage-lite)
+target_link_libraries(worker PUBLIC CURL::libcurl util_debug azure-storage-lite Threads::Threads)
 
 # Unit tests for the pure logic (domain extraction, hashing, shared state,
 # task encoding). No network or curl involved.
@@ -55,4 +56,5 @@ add_executable(unit_tests
         query_phases.cc
         shared_state.cc)
 target_include_directories(unit_tests PUBLIC util .)
+target_link_libraries(unit_tests PUBLIC Threads::Threads)
 add_test(NAME unit_tests COMMAND unit_tests)

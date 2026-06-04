@@ -1,6 +1,7 @@
 #include "query_phases.hh"
 
 #include "domain_counts.hh"
+#include "parallel.hh"
 #include "state_keys.hh"
 
 #include <string>
@@ -12,15 +13,22 @@ Result<uint64_t> run_merge( SharedState& shared, const Task& task )
    auto keys = shared.list( aggregated_prefix( task.subpartition ) );
    if ( !keys ) return Err( std::move( keys ).error() );
 
-   std::vector<std::string> blobs;
-   blobs.reserve( keys->size() );
+   // Fetch all Domain Count Blobs for this Subpartition concurrently (the GETs
+   // dominate the merge phase on Azure), into fixed slots so string_views stay
+   // stable, then fold them single-threaded.
+   std::vector<std::string> blobs( keys->size() );
+   if ( auto r = parallel_for( keys->size(), blob_parallelism(), [&]( size_t i ) -> Result<> {
+           auto blob = shared.get( ( *keys )[i] );
+           if ( !blob ) return Err( std::move( blob ).error() );
+           blobs[i] = *std::move( blob );
+           return {};
+        } );
+        !r )
+      return Err( std::move( r ).error() );
+
    std::unordered_map<std::string_view, uint64_t> merged;
-   for ( const auto& key : *keys ) {
-      auto blob = shared.get( key );
-      if ( !blob ) return Err( std::move( blob ).error() );
-      blobs.push_back( *std::move( blob ) );
-      parse_counts( blobs.back(), merged );
-   }
+   for ( const auto& blob : blobs )
+      parse_counts( blob, merged );
 
    const auto top = top_by_count( merged, top_k );
    if ( auto r = shared.put( top25_key( task.subpartition ), format_domain_count_blob( top ) ); !r ) {
@@ -31,13 +39,15 @@ Result<uint64_t> run_merge( SharedState& shared, const Task& task )
 
 Result<> print_overall_top25( SharedState& shared, size_t num_subpartitions )
 {
-   std::vector<std::string> blobs;
-   blobs.reserve( num_subpartitions );
-   for ( size_t k = 0; k < num_subpartitions; ++k ) {
-      auto blob = shared.get( top25_key( k ) );
-      if ( !blob ) return Err( std::move( blob ).error() );
-      blobs.push_back( *std::move( blob ) );
-   }
+   std::vector<std::string> blobs( num_subpartitions );
+   if ( auto r = parallel_for( num_subpartitions, blob_parallelism(), [&]( size_t k ) -> Result<> {
+           auto blob = shared.get( top25_key( k ) );
+           if ( !blob ) return Err( std::move( blob ).error() );
+           blobs[k] = *std::move( blob );
+           return {};
+        } );
+        !r )
+      return Err( std::move( r ).error() );
    print_top_k_stdout( merge_and_top_k( blobs, top_k ) );
    return {};
 }

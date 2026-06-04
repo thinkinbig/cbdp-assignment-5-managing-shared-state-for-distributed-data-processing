@@ -1,6 +1,22 @@
 #include "CurlEasyPtr.h"
 #include <sstream>
+#include <stdexcept>
+#include <string>
 #include <curl/curl.h>
+
+namespace {
+// Reject non-success HTTP responses. libcurl reports CURLE_OK whenever it
+// receives *any* reply, so a 404/403 error body (e.g. an Azure SAS failure or a
+// missing blob) would otherwise be streamed to the parser as if it were input,
+// silently yielding an empty result. file:// URLs report code 0 → not an error.
+void throwOnHttpError(CURL* handle, const std::string& url)
+{
+   long httpCode = 0;
+   curl_easy_getinfo(handle, CURLINFO_RESPONSE_CODE, &httpCode);
+   if (httpCode >= 400)
+      throw std::runtime_error("HTTP " + std::to_string(httpCode) + " for " + url);
+}
+}
 
 CurlGlobalSetup::CurlGlobalSetup()
 // Constructor
@@ -53,6 +69,7 @@ std::stringstream CurlEasyPtr::performToStringStream()
    auto res = curl_easy_perform(ptr);
    if (res != CURLE_OK)
       throw std::runtime_error(curl_easy_strerror(res));
+   throwOnHttpError(ptr, url);
    return responseData;
 }
 
@@ -70,4 +87,5 @@ void CurlEasyPtr::performStreaming(const std::function<void(std::string_view)>& 
    auto res = curl_easy_perform(ptr);
    if (res != CURLE_OK)
       throw std::runtime_error(curl_easy_strerror(res));
+   throwOnHttpError(ptr, url);
 }

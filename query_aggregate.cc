@@ -3,11 +3,16 @@
 #include "CurlEasyPtr.h"
 #include "domain.hh"
 #include "line_stream.hh"
+#include "parallel.hh"
 #include "state_keys.hh"
 
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -53,12 +58,11 @@ void count_row( HetCounts& totals, uint64_t& rows, std::string_view row )
       out += std::to_string( count );
       out += '\n';
    }
-   for ( size_t k = 0; k < task.num_subpartitions; ++k ) {
-      if ( auto r = shared.put( aggregated_key( k, task.partition_id ), buckets[k] ); !r ) {
-         return Err( std::move( r ).error() );
-      }
-   }
-   return {};
+   // One PUT per subpartition; they target distinct keys and are latency-bound,
+   // so issue them concurrently rather than one round-trip at a time.
+   return parallel_for( task.num_subpartitions, blob_parallelism(), [&]( size_t k ) -> Result<> {
+      return shared.put( aggregated_key( k, task.partition_id ), buckets[k] );
+   } );
 }
 
 } // namespace
@@ -67,6 +71,7 @@ Result<uint64_t> run_aggregate( CurlEasyPtr& curl, SharedState& shared, const Ta
 {
    HetCounts totals;
    uint64_t rows = 0;
+   const auto t_start = std::chrono::steady_clock::now();
    auto lines = for_each_line_from_chunks(
       [&]( auto&& on_chunk ) {
          curl.setUrl( task.url );
@@ -74,6 +79,17 @@ Result<uint64_t> run_aggregate( CurlEasyPtr& curl, SharedState& shared, const Ta
       },
       [&]( std::string_view line ) { count_row( totals, rows, line ); } );
    if ( !lines ) return Err( std::move( lines ).error() );
+   const auto t_downloaded = std::chrono::steady_clock::now();
    if ( auto w = write_aggregate_buckets( totals, shared, task ); !w ) return Err( std::move( w ).error() );
+   const auto t_written = std::chrono::steady_clock::now();
+
+   // Diagnostic: split download+parse cost from blob-write cost per partition so
+   // we can see which dominates (and spot per-partition download jitter that would
+   // point at TLS/connection reuse rather than bandwidth). Off unless CBDP_STATS set.
+   if ( const char* s = std::getenv( "CBDP_STATS" ); s && *s ) {
+      const std::chrono::duration<double> dl = t_downloaded - t_start, wr = t_written - t_downloaded;
+      std::fprintf( stderr, "[stats pid=%d] aggregate p=%zu  dl+parse %7.3f s  write %7.3f s  rows %llu\n",
+                    getpid(), task.partition_id, dl.count(), wr.count(), static_cast<unsigned long long>( rows ) );
+   }
    return rows;
 }

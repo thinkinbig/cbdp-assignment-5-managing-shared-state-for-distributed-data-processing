@@ -44,6 +44,8 @@ sas_expiry() {
 }
 
 blob_read_url() {
+
+   
    local blob="$1"
    local expiry sas
    expiry="$(sas_expiry)"

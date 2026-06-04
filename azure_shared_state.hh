@@ -26,4 +26,8 @@ public:
    [[nodiscard]] Result<> put( const std::string& key, std::string_view data ) override;
    [[nodiscard]] Result<std::string> get( const std::string& key ) override;
    [[nodiscard]] Result<std::vector<std::string>> list( const std::string& prefix ) override;
+
+   /// Prime the TLS session + auth + client thread pool with one throwaway list,
+   /// so the first real put/get does not pay the cold-start latency.
+   [[nodiscard]] Result<> warmup() override;
 };

@@ -2,9 +2,13 @@
 
 #include "result.hh"
 
+#include <chrono>
+#include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 /// Abstraction over the shared state used to exchange intermediate aggregates
@@ -18,7 +22,10 @@
 class SharedState
 {
 public:
-   virtual ~SharedState() = default;
+   /// On destruction, dump per-operation stats to stderr if `CBDP_STATS` is set
+   /// (one line per op kind: count, total seconds, mean ms). Off by default so
+   /// normal runs and unit tests stay quiet.
+   virtual ~SharedState();
 
    /// Prepare a fresh, empty state for a new run (coordinator calls this once
    /// before dispatching work). Idempotent for workers' purposes.
@@ -32,6 +39,42 @@ public:
 
    /// List all keys that start with \p prefix.
    [[nodiscard]] virtual Result<std::vector<std::string>> list( const std::string& prefix ) = 0;
+
+   /// Establish backend connections (TLS handshake, auth, client thread pool)
+   /// before the first real op, so the first put/get on a worker does not pay
+   /// that one-time warm-up on the critical path (measured ~0.6-1.0 s on the
+   /// first Azure blob op per worker vs ~20 ms after). Deliberately not folded
+   /// into op-stats. No-op for backends with no connection setup (local files).
+   [[nodiscard]] virtual Result<> warmup() { return {}; }
+
+protected:
+   /// Per-op-kind tally: how many calls and how long they took in aggregate.
+   struct OpStats
+   {
+      uint64_t count = 0;
+      double total_s = 0.0;
+   };
+   OpStats reset_stats_, put_stats_, get_stats_, list_stats_;
+
+   /// Time `fn` (run via try_io) and fold the elapsed wall-clock into \p stats.
+   /// Backends call this instead of try_io directly, so both share one
+   /// instrumentation path and the numbers are comparable across backends.
+   /// `put`/`get` are now issued concurrently (see parallel.hh), so the tally
+   /// update is guarded; the lock covers only the counter bump, not the I/O.
+   template <typename F>
+   auto time_op( OpStats& stats, F&& fn ) -> Result<std::invoke_result_t<F>>
+   {
+      const auto t0 = std::chrono::steady_clock::now();
+      auto r = try_io( std::forward<F>( fn ) );
+      const std::chrono::duration<double> dt = std::chrono::steady_clock::now() - t0;
+      const std::lock_guard<std::mutex> lock( stats_mutex_ );
+      ++stats.count;
+      stats.total_s += dt.count();
+      return r;
+   }
+
+private:
+   std::mutex stats_mutex_;
 };
 
 /// Shared state backed by files inside a single directory. Each key is one file

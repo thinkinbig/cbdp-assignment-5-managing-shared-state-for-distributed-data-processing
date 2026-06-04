@@ -1,5 +1,9 @@
 #include "AzureBlobClient.h"
 
+#include "parallel.hh"
+
+#include <algorithm>
+
 static std::string formatError(const azure::storage_lite::storage_error& error)
 // Format an Azure storage error
 {
@@ -13,7 +17,9 @@ azure::storage_lite::blob_client AzureBlobClient::createClient(const std::string
    std::shared_ptr<storage_credential> cred = std::make_shared<token_credential>(accessToken);
    std::shared_ptr<storage_account> account = std::make_shared<storage_account>(accountName, std::move(cred), /* use_https */ true);
 
-   return {std::move(account), 16};
+   // The client's worker-thread pool caps how many of our fanned-out blob
+   // requests (parallel.hh) actually run concurrently, so size it to match.
+   return {std::move(account), std::max(16, static_cast<int>(blob_parallelism()))};
 }
 
 AzureBlobClient::AzureBlobClient(const std::string& accountName, const std::string& accessToken)

@@ -189,6 +189,7 @@ collect_results() {
    ln -sfn "$(basename "$log_file")" "${RESULTS_DIR}/latest.log"
    write_run_meta "$stamp"
    print_summary "$log_file"
+   collect_worker_stats "$stamp"
 }
 
 print_summary() {
@@ -215,6 +216,42 @@ print_summary() {
    echo "================================="
 }
 
+collect_worker_stats() {
+   # Each worker prints its per-operation [stats] lines (blob put/get ms/op,
+   # per-partition dl+parse vs write) at process exit, but only when CBDP_STATS
+   # is set. Pull them into one file keyed to the same timestamp as the
+   # coordinator log, so an instrumented run's latency breakdown is captured
+   # without manual `az container logs` per worker.
+   local stamp="$1" out i state
+   [[ -n "${CBDP_STATS:-}" ]] || return 0
+
+   out="${RESULTS_DIR}/worker-stats-${stamp}.txt"
+   echo "Collecting worker stats to $out (waiting for workers to terminate) ..."
+   : >"$out"
+
+   # Stats print on exit, so wait for workers to terminate first — but poll all
+   # of them together with one overall timeout (~90s), not 60s each serially.
+   for _ in $(seq 1 45); do
+      local pending=0
+      for i in $(seq 1 "$WORKERS"); do
+         state="$(az container show -g "$RESOURCE_GROUP" -n "worker$i" \
+            --query "containers[0].instanceView.currentState.state" -o tsv 2>/dev/null || true)"
+         [[ "$state" == "Terminated" ]] || pending=$((pending + 1))
+      done
+      [[ "$pending" -eq 0 ]] && break
+      sleep 2
+   done
+
+   for i in $(seq 1 "$WORKERS"); do
+      {
+         echo "########## worker$i ##########"
+         az container logs -g "$RESOURCE_GROUP" -n "worker$i" 2>/dev/null \
+            | grep -E '\[stats' || echo "(no stats lines)"
+      } >>"$out"
+   done
+   echo "Worker stats saved: $out"
+}
+
 wait_and_collect_results() {
    local stamp log_file
    stamp="$(date +%Y%m%d-%H%M%S)"
@@ -225,16 +262,29 @@ wait_and_collect_results() {
    echo "(full clickbench can take several minutes)"
    echo
 
-   # --follow prints output live and exits when the container stops.
+   # --follow prints output live, but on reconnect the az CLI re-emits buffered
+   # lines, which duplicates them in the saved file (we saw each line ×3, and a
+   # stuck run logged its one line 440×). Stream to the console for a live view,
+   # then overwrite the saved file with a single clean fetch once the container
+   # has stopped so the authoritative log is de-duplicated.
    if ! timeout "$WAIT_SECONDS" az container logs -g "$RESOURCE_GROUP" -n coordinator --follow \
       | tee "$log_file"; then
       echo >&2
       echo "Log stream ended (timeout or container stopped)." >&2
    fi
 
+   if [[ "$(coordinator_container_state)" == "Terminated" ]]; then
+      local clean
+      clean="$(az container logs -g "$RESOURCE_GROUP" -n coordinator 2>/dev/null || true)"
+      if [[ -n "$clean" && "$clean" != "None" && "$clean" != "null" ]]; then
+         printf '%s\n' "$clean" >"$log_file"
+      fi
+   fi
+
    ln -sfn "$(basename "$log_file")" "${RESULTS_DIR}/latest.log"
    write_run_meta "$stamp"
    print_summary "$log_file"
+   collect_worker_stats "$stamp"
 }
 
 build_images() {
@@ -317,6 +367,7 @@ deploy_containers() {
          CBDP_AZURE_ACCOUNT="$CBDP_AZURE_ACCOUNT" \
          CBDP_AZURE_TOKEN="$CBDP_AZURE_TOKEN" \
          CBDP_AZURE_CONTAINER="$CBDP_AZURE_CONTAINER" \
+         CBDP_STATS="${CBDP_STATS:-}" \
       -o none
 
    coord_ip="$(wait_for_coordinator_ip)"
@@ -338,6 +389,7 @@ deploy_containers() {
             CBDP_AZURE_ACCOUNT="$CBDP_AZURE_ACCOUNT" \
             CBDP_AZURE_TOKEN="$CBDP_AZURE_TOKEN" \
             CBDP_AZURE_CONTAINER="$CBDP_AZURE_CONTAINER" \
+            CBDP_STATS="${CBDP_STATS:-}" \
          -o none &
    done
    wait
