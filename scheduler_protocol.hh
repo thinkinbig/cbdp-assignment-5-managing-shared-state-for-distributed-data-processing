@@ -3,6 +3,7 @@
 #include "result.hh"
 #include "task.hh"
 
+#include <chrono>
 #include <cstdlib>
 #include <string>
 #include <string_view>
@@ -16,6 +17,12 @@ inline constexpr int scheduler_protocol_version = 1;
       return std::string_view { s } == "hybrid";
    }
    return false;
+}
+
+[[nodiscard]] inline int64_t scheduler_now_ms()
+{
+   return std::chrono::duration_cast<std::chrono::milliseconds>( std::chrono::system_clock::now().time_since_epoch() )
+      .count();
 }
 
 [[nodiscard]] inline int lease_ttl_seconds()

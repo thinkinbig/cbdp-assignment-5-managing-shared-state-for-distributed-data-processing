@@ -1,10 +1,10 @@
 #include "CurlEasyPtr.h"
 #include "address.hh"
 #include "eventloop.hh"
+#include "hybrid_coordinator.hh"
 #include "job_queue.hh"
 #include "query_phases.hh"
 #include "result.hh"
-#include "distributed_scheduler.hh"
 #include "scheduler_keys.hh"
 #include "scheduler_protocol.hh"
 #include "shared_state.hh"
@@ -50,22 +50,6 @@ void sanitize_line( std::string& line )
    return encode_merge( task.subpartition );
 }
 
-[[nodiscard]] Result<> bootstrap_hybrid_jobs( SharedState& shared, const std::vector<std::string>& urls,
-                                            size_t num_subpartitions )
-{
-   if ( auto r = shared.put( meta_phase_key(), "aggregate" ); !r ) return Err( std::move( r ).error() );
-   if ( auto r = shared.put( meta_num_partitions_key(), std::to_string( urls.size() ) ); !r )
-      return Err( std::move( r ).error() );
-   if ( auto r = shared.put( meta_num_subpartitions_key(), std::to_string( num_subpartitions ) ); !r )
-      return Err( std::move( r ).error() );
-   for ( size_t i = 0; i < urls.size(); ++i ) {
-      const auto key = pending_aggregate_key( i );
-      const auto payload = encode_aggregate( i, num_subpartitions, urls[i] );
-      if ( auto r = shared.put_if_absent( key, payload ); !r ) return Err( std::move( r ).error() );
-   }
-   return {};
-}
-
 struct WorkerState
 {
    TCPSocket sock;
@@ -98,7 +82,7 @@ public:
    void reclaim_stale_jobs()
    {
       const auto now = std::chrono::steady_clock::now();
-      if ( hybrid_mode_ ) reclaim_expired_claims();
+      if ( hybrid_mode_ ) reclaim_expired_claims( shared_, urls_, num_subpartitions_ );
 
       std::vector<int> stale;
       for ( const auto& [fd, sent_at] : dispatched_at_ ) {
@@ -170,41 +154,6 @@ private:
       const std::chrono::duration<double> dt = now - phase_start_;
       phase_start_ = now;
       std::cerr << "all partitions aggregated; starting merge phase (aggregate " << dt.count() << " s)" << std::endl;
-   }
-
-   void reclaim_expired_claims()
-   {
-      const auto keys = shared_.list( claim_aggregate_prefix() );
-      if ( !keys ) return;
-      const int64_t now_ms = DistributedScheduler::now_ms();
-      for ( const auto& claim_key : *keys ) {
-         auto blob = shared_.get( claim_key );
-         if ( !blob ) continue;
-         const auto dot = claim_key.rfind( '.' );
-         if ( dot == std::string::npos ) continue;
-         size_t pid = 0;
-         try {
-            pid = static_cast<size_t>( std::stoull( claim_key.substr( dot + 1 ) ) );
-         } catch ( ... ) {
-            continue;
-         }
-         const auto t1 = blob->find( '\t' );
-         const auto t2 = blob->find( '\t', t1 == std::string::npos ? 0 : t1 + 1 );
-         if ( t1 == std::string::npos || t2 == std::string::npos ) continue;
-         int64_t lease_until = 0;
-         try {
-            lease_until = std::stoll( blob->substr( t2 + 1 ) );
-         } catch ( ... ) {
-            continue;
-         }
-         if ( lease_until >= now_ms ) continue;
-         if ( auto done = shared_.get( done_aggregate_key( pid ) ); done ) continue;
-         (void)shared_.remove( claim_key );
-         if ( pid < urls_.size() ) {
-            (void)shared_.put_if_absent( pending_aggregate_key( pid ),
-                                          encode_aggregate( pid, num_subpartitions_, urls_[pid] ) );
-         }
-      }
    }
 
    bool handle_hybrid_control( int fd, std::string_view frame )

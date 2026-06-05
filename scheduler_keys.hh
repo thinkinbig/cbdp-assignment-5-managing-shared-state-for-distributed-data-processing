@@ -1,9 +1,12 @@
 #pragma once
 
+#include "scheduler_protocol.hh"
 #include "task.hh"
 
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <string_view>
 
 /// Shared-state key helpers for hybrid scheduler metadata (see plan v3).
 
@@ -52,4 +55,48 @@
 [[nodiscard]] inline std::string format_claim_value( int worker_id, int64_t issued_ms, int64_t lease_until_ms )
 {
    return std::to_string( worker_id ) + '\t' + std::to_string( issued_ms ) + '\t' + std::to_string( lease_until_ms );
+}
+
+struct ClaimRecord
+{
+   int worker_id = 0;
+   int64_t issued_ms = 0;
+   int64_t lease_until_ms = 0;
+};
+
+/// Parse `worker_id\tissued_ms\tlease_until_ms` written by `format_claim_value`.
+[[nodiscard]] inline std::optional<ClaimRecord> parse_claim_record( std::string_view record )
+{
+   const auto t1 = record.find( '\t' );
+   if ( t1 == std::string_view::npos ) return std::nullopt;
+   const auto t2 = record.find( '\t', t1 + 1 );
+   if ( t2 == std::string_view::npos ) return std::nullopt;
+   try {
+      ClaimRecord claim;
+      claim.worker_id = std::stoi( std::string( record.substr( 0, t1 ) ) );
+      claim.issued_ms = std::stoll( std::string( record.substr( t1 + 1, t2 - t1 - 1 ) ) );
+      claim.lease_until_ms = std::stoll( std::string( record.substr( t2 + 1 ) ) );
+      return claim;
+   } catch ( ... ) {
+      return std::nullopt;
+   }
+}
+
+[[nodiscard]] inline std::optional<int> claim_owner_id( std::string_view record )
+{
+   if ( const auto claim = parse_claim_record( record ) ) return claim->worker_id;
+   return std::nullopt;
+}
+
+[[nodiscard]] inline bool claim_lease_expired( std::string_view record, int64_t now_ms )
+{
+   if ( const auto claim = parse_claim_record( record ) ) return claim->lease_until_ms < now_ms;
+   return false;
+}
+
+[[nodiscard]] inline std::string make_fresh_claim_value( int worker_id )
+{
+   const int64_t issued = scheduler_now_ms();
+   const int64_t until = issued + static_cast<int64_t>( lease_ttl_seconds() ) * 1000;
+   return format_claim_value( worker_id, issued, until );
 }

@@ -49,9 +49,7 @@ public:
 
    [[nodiscard]] std::optional<Task> acquire_next();
 
-   [[nodiscard]] static int64_t now_ms();
    [[nodiscard]] std::string make_claim_value() const;
-   [[nodiscard]] std::string make_claim_value_for( int worker_id ) const;
 
 private:
    [[nodiscard]] Result<std::optional<Task>> try_claim_key( const std::string& pending_key, const std::string& claim_key );

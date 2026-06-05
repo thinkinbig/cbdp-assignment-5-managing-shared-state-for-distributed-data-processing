@@ -17,17 +17,6 @@ namespace {
    return 8;
 }
 
-/// Parse the worker-id (first tab-delimited field) out of a claim record.
-[[nodiscard]] std::optional<int> claim_owner( const std::string& record )
-{
-   const auto tab = record.find( '\t' );
-   if ( tab == std::string::npos ) return std::nullopt;
-   try {
-      return std::stoi( record.substr( 0, tab ) );
-   } catch ( ... ) {
-      return std::nullopt;
-   }
-}
 } // namespace
 
 DistributedScheduler::DistributedScheduler( SharedState& shared, int worker_id, size_t num_subpartitions )
@@ -81,20 +70,7 @@ std::optional<Task> DistributedScheduler::try_steal_tail()
    return std::nullopt;
 }
 
-int64_t DistributedScheduler::now_ms()
-{
-   return std::chrono::duration_cast<std::chrono::milliseconds>( std::chrono::system_clock::now().time_since_epoch() )
-      .count();
-}
-
-std::string DistributedScheduler::make_claim_value() const { return make_claim_value_for( worker_id_ ); }
-
-std::string DistributedScheduler::make_claim_value_for( int worker_id ) const
-{
-   const int64_t issued = now_ms();
-   const int64_t until = issued + static_cast<int64_t>( lease_ttl_seconds() ) * 1000;
-   return format_claim_value( worker_id, issued, until );
-}
+std::string DistributedScheduler::make_claim_value() const { return make_fresh_claim_value( worker_id_ ); }
 
 Result<std::optional<Task>> DistributedScheduler::try_claim_key( const std::string& pending_key,
                                                                  const std::string& claim_key )
@@ -152,7 +128,7 @@ Result<> DistributedScheduler::renew_claim( const Task& task )
    if ( !current ) return Err( std::move( current ).error() );
    // Only refresh a lease we still hold: if the claim was handed off to a peer
    // (or reclaimed) we must not stomp the new owner's lease.
-   if ( claim_owner( current->data ) != worker_id_ ) return {};
+   if ( claim_owner_id( current->data ) != worker_id_ ) return {};
    return shared_.put_if_match( key, make_claim_value(), current->etag );
 }
 

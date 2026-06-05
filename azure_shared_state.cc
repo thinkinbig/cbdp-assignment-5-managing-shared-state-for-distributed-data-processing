@@ -2,7 +2,6 @@
 
 #include "parallel.hh"
 
-#include <cstdlib>
 #include <sstream>
 #include <stdexcept>
 
@@ -41,10 +40,6 @@ Result<> AzureBlobSharedState::put( const std::string& key, std::string_view dat
       std::stringstream stream;
       stream.write( data.data(), static_cast<std::streamsize>( data.size() ) );
       client_.uploadStringStream( key, stream );
-      const auto etag = compute_etag( data );
-      std::stringstream etag_stream;
-      etag_stream << etag;
-      client_.uploadStringStream( etag_key( key ), etag_stream );
    } );
 }
 
@@ -64,44 +59,37 @@ Result<std::vector<std::string>> AzureBlobSharedState::list( const std::string& 
    } );
 }
 
-std::string AzureBlobSharedState::compute_etag( std::string_view data )
-{
-   uint64_t hash = 14695981039346656037ULL;
-   for ( char ch : data ) {
-      const unsigned char c = static_cast<unsigned char>( ch );
-      hash ^= c;
-      hash *= 1099511628211ULL;
-   }
-   return std::to_string( hash );
-}
-
-std::string AzureBlobSharedState::etag_key( const std::string& key ) { return key + ".etag"; }
-
 Result<> AzureBlobSharedState::put_if_absent( const std::string& key, std::string_view data )
 {
-   if ( client_.blobExists( key ) ) return Err( Error::conflict( "key already exists: " + key ) );
-   return put( key, data );
+   // Atomic create-if-absent via REST `If-None-Match: *` (a single round trip the
+   // storage service serializes), so two racing workers can never both claim the
+   // same partition. The Conflict result is a return value, not a thrown one, so it
+   // survives try_io (which would otherwise collapse it to an Io error).
+   AzureBlobClient::CondWrite outcome = AzureBlobClient::CondWrite::Applied;
+   auto r = time_op( put_stats_, [&] { outcome = client_.putBlobIfAbsent( key, data ); } );
+   if ( !r ) return Err( std::move( r ).error() );
+   if ( outcome == AzureBlobClient::CondWrite::PreconditionFailed )
+      return Err( Error::conflict( "key already exists: " + key ) );
+   return {};
 }
 
 Result<> AzureBlobSharedState::put_if_match( const std::string& key, std::string_view data, std::string_view etag )
 {
-   auto current = get_with_etag( key );
-   if ( !current ) return Err( std::move( current ).error() );
-   if ( current->etag != etag ) return Err( Error::conflict( "etag mismatch for key: " + key ) );
-   return put( key, data );
+   // Atomic compare-and-set via REST `If-Match: <etag>` against the blob's native ETag.
+   AzureBlobClient::CondWrite outcome = AzureBlobClient::CondWrite::Applied;
+   auto r = time_op( put_stats_, [&] { outcome = client_.putBlobIfMatch( key, data, std::string( etag ) ); } );
+   if ( !r ) return Err( std::move( r ).error() );
+   if ( outcome == AzureBlobClient::CondWrite::PreconditionFailed )
+      return Err( Error::conflict( "etag mismatch for key: " + key ) );
+   return {};
 }
 
 Result<BlobWithEtag> AzureBlobSharedState::get_with_etag( const std::string& key )
 {
-   return time_op( get_stats_, [&] {
-      auto data = std::move( client_.downloadStringStream( key ) ).str();
-      std::string etag;
-      if ( client_.blobExists( etag_key( key ) ) ) {
-         etag = std::move( client_.downloadStringStream( etag_key( key ) ) ).str();
-      } else {
-         etag = compute_etag( data );
-      }
-      return BlobWithEtag { std::move( data ), std::move( etag ) };
+   return time_op( get_stats_, [&]() -> BlobWithEtag {
+      auto blob = client_.getBlobWithEtag( key );
+      if ( !blob ) throw std::runtime_error( "shared-state key not found: " + key );
+      return BlobWithEtag { std::move( blob->first ), std::move( blob->second ) };
    } );
 }
 
@@ -109,7 +97,6 @@ Result<> AzureBlobSharedState::remove( const std::string& key )
 {
    return time_op( put_stats_, [&] {
       if ( client_.blobExists( key ) ) client_.deleteBlob( key );
-      if ( client_.blobExists( etag_key( key ) ) ) client_.deleteBlob( etag_key( key ) );
    } );
 }
 
@@ -120,16 +107,4 @@ Result<> AzureBlobSharedState::warmup()
    // Not folded into op-stats (it is not query work). Errors are non-fatal here:
    // if the container is not ready yet, the first real op surfaces it normally.
    return try_io( [&] { (void)client_.listBlobs(); } );
-}
-
-std::unique_ptr<SharedState> make_shared_state()
-{
-   const char* account = std::getenv( "CBDP_AZURE_ACCOUNT" );
-   const char* token = std::getenv( "CBDP_AZURE_TOKEN" );
-   if ( account && *account && token && *token ) {
-      const char* container = std::getenv( "CBDP_AZURE_CONTAINER" );
-      return std::make_unique<AzureBlobSharedState>( account, token,
-                                                     container && *container ? container : "cbdp-assignment-5" );
-   }
-   return std::make_unique<LocalFileSharedState>( shared_state_dir() );
 }

@@ -9,6 +9,7 @@
 # Usage:
 #   ./deployAzure.sh                     # build, push, deploy, wait, save results
 #   ./deployAzure.sh --workers 8
+#   ./deployAzure.sh --hybrid --workers 16   # hybrid scheduler + P2P steal on ACI
 #   ./deployAzure.sh --skip-build        # push existing local images only
 #   ./deployAzure.sh --skip-build --skip-push   # redeploy images already in ACR
 #   ./deployAzure.sh --no-wait           # deploy only, do not wait for completion
@@ -28,6 +29,7 @@
 #   CBDP_AZURE_ACCOUNT   (default: cbdpa226)
 #   CBDP_AZURE_CONTAINER (default: cbdp-assignment-5)
 #   CBDP_INPUT_CONTAINER (default: cbdp-input)
+#   CBDP_SCHEDULER_MODE   (central|hybrid; set automatically by --hybrid)
 #
 set -euo pipefail
 
@@ -45,6 +47,8 @@ CBDP_AZURE_CONTAINER="${CBDP_AZURE_CONTAINER:-cbdp-assignment-5}"
 
 WORKERS=4
 SUBPARTITIONS=16
+HYBRID=0
+P2P_PORT=4243
 FILELIST_URL=""
 BLOB_INPUT=0
 SKIP_BUILD=0
@@ -65,6 +69,7 @@ while [[ $# -gt 0 ]]; do
    case "$1" in
       -h|--help) usage 0 ;;
       --workers) WORKERS="$2"; shift 2 ;;
+      --hybrid) HYBRID=1; shift ;;
       --subpartitions) SUBPARTITIONS="$2"; shift 2 ;;
       --filelist) FILELIST_URL="$2"; shift 2 ;;
       --blob-input) BLOB_INPUT=1; shift ;;
@@ -165,6 +170,7 @@ write_run_meta() {
       echo "resource_group=$RESOURCE_GROUP"
       echo "location=$AZ_LOCATION"
       echo "workers=$WORKERS"
+      echo "scheduler_mode=$([ "$HYBRID" -eq 1 ] && echo hybrid || echo central)"
       echo "subpartitions=$SUBPARTITIONS"
       echo "filelist_url=$FILELIST_URL"
       echo "input_source=${INPUT_SOURCE:-http}"
@@ -343,6 +349,24 @@ deploy_containers() {
    coord_fqdn="${coord_dns_label}.${AZ_LOCATION}.azurecontainer.io"
    echo "Coordinator FQDN: $coord_fqdn"
 
+   scheduler_env=()
+   if [[ "$HYBRID" -eq 1 ]]; then
+      scheduler_env+=(CBDP_SCHEDULER_MODE=hybrid)
+      echo "Scheduler:      hybrid (shared-state claims + P2P steal on port $P2P_PORT)"
+   else
+      echo "Scheduler:      central"
+   fi
+
+   coord_env=(
+      CBDP_FILELIST_URL="$FILELIST_URL"
+      CBDP_SUBPARTITIONS="$SUBPARTITIONS"
+      CBDP_AZURE_ACCOUNT="$CBDP_AZURE_ACCOUNT"
+      CBDP_AZURE_TOKEN="$CBDP_AZURE_TOKEN"
+      CBDP_AZURE_CONTAINER="$CBDP_AZURE_CONTAINER"
+      CBDP_STATS="${CBDP_STATS:-}"
+   )
+   coord_env+=("${scheduler_env[@]}")
+
    echo "Creating coordinator + $WORKERS worker(s) on Azure ($AZ_LOCATION), in parallel ..."
    az container create -g "$RESOURCE_GROUP" --location "$AZ_LOCATION" \
       --name coordinator \
@@ -356,36 +380,62 @@ deploy_containers() {
       --ip-address Public \
       --ports 4242 \
       --dns-name-label "$coord_dns_label" \
-      --environment-variables \
-         CBDP_FILELIST_URL="$FILELIST_URL" \
-         CBDP_SUBPARTITIONS="$SUBPARTITIONS" \
-         CBDP_AZURE_ACCOUNT="$CBDP_AZURE_ACCOUNT" \
-         CBDP_AZURE_TOKEN="$CBDP_AZURE_TOKEN" \
-         CBDP_AZURE_CONTAINER="$CBDP_AZURE_CONTAINER" \
-         CBDP_STATS="${CBDP_STATS:-}" \
+      --environment-variables "${coord_env[@]}" \
       -o none &
 
    for i in $(seq 1 "$WORKERS"); do
-      az container create -g "$RESOURCE_GROUP" --location "$AZ_LOCATION" \
-         --name "worker$i" \
-         --image "$REGISTRY/cbdp_worker:latest" \
-         --os-type Linux \
-         --registry-login-server "$REGISTRY" \
-         --registry-username "$REGISTRY_NAME" \
-         --registry-password "$acr_pass" \
-         --restart-policy Never \
-         --cpu 1 --memory 1 \
-         --environment-variables \
-            CBDP_COORDINATOR="$coord_fqdn" \
-            CBDP_AZURE_ACCOUNT="$CBDP_AZURE_ACCOUNT" \
-            CBDP_AZURE_TOKEN="$CBDP_AZURE_TOKEN" \
-            CBDP_AZURE_CONTAINER="$CBDP_AZURE_CONTAINER" \
-            CBDP_STATS="${CBDP_STATS:-}" \
-         -o none &
+      worker_dns_label="${CBDP_WORKER_DNS_PREFIX:-cbdp-w${i}}-$RANDOM$RANDOM"
+      worker_fqdn="${worker_dns_label}.${AZ_LOCATION}.azurecontainer.io"
+      worker_env=(
+         CBDP_COORDINATOR="$coord_fqdn"
+         CBDP_AZURE_ACCOUNT="$CBDP_AZURE_ACCOUNT"
+         CBDP_AZURE_TOKEN="$CBDP_AZURE_TOKEN"
+         CBDP_AZURE_CONTAINER="$CBDP_AZURE_CONTAINER"
+         CBDP_STATS="${CBDP_STATS:-}"
+      )
+      worker_env+=("${scheduler_env[@]}")
+      if [[ "$HYBRID" -eq 1 ]]; then
+         worker_env+=(
+            CBDP_P2P_HOST="$worker_fqdn"
+            CBDP_P2P_PORT="$P2P_PORT"
+         )
+      fi
+
+      if [[ "$HYBRID" -eq 1 ]]; then
+         az container create -g "$RESOURCE_GROUP" --location "$AZ_LOCATION" \
+            --name "worker$i" \
+            --image "$REGISTRY/cbdp_worker:latest" \
+            --os-type Linux \
+            --registry-login-server "$REGISTRY" \
+            --registry-username "$REGISTRY_NAME" \
+            --registry-password "$acr_pass" \
+            --restart-policy Never \
+            --cpu 1 --memory 1 \
+            --ip-address Public \
+            --ports "$P2P_PORT" \
+            --dns-name-label "$worker_dns_label" \
+            --environment-variables "${worker_env[@]}" \
+            -o none &
+      else
+         az container create -g "$RESOURCE_GROUP" --location "$AZ_LOCATION" \
+            --name "worker$i" \
+            --image "$REGISTRY/cbdp_worker:latest" \
+            --os-type Linux \
+            --registry-login-server "$REGISTRY" \
+            --registry-username "$REGISTRY_NAME" \
+            --registry-password "$acr_pass" \
+            --restart-policy Never \
+            --cpu 1 --memory 1 \
+            --environment-variables "${worker_env[@]}" \
+            -o none &
+      fi
    done
    wait
 
    echo "Deployed. Coordinator listens on $coord_fqdn:4242"
+   if [[ "$HYBRID" -eq 1 ]]; then
+      echo "Hybrid workers expose P2P steal on port $P2P_PORT (public DNS per worker)."
+   fi
 }
 
 require_tools
@@ -395,6 +445,7 @@ echo "Registry:       $REGISTRY"
 echo "Storage:        $CBDP_AZURE_ACCOUNT / $CBDP_AZURE_CONTAINER"
 echo "Location:       $AZ_LOCATION"
 echo "Workers:        $WORKERS"
+echo "Scheduler:      $([ "$HYBRID" -eq 1 ] && echo hybrid || echo central)"
 echo "CLI user:       $(az account show --query user.name -o tsv)"
 
 if [[ "$DELETE_ONLY" -eq 1 ]]; then

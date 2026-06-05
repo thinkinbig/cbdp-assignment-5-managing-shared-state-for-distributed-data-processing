@@ -119,7 +119,6 @@ public:
    [[nodiscard]] Result<> remove( const std::string& key ) override;
 
 private:
-   [[nodiscard]] static std::string compute_etag( std::string_view data );
    [[nodiscard]] static std::string etag_path( const std::string& key );
 };
 

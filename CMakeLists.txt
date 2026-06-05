@@ -28,29 +28,39 @@ set(AZURE_BACKEND_SOURCES
         AzureBlobClient.cpp
         azure_shared_state.cc)
 
-add_executable(coordinator
-        coordinator.cpp
+set(NETWORKED_COMMON_SOURCES
         CurlEasyPtr.cpp
-        distributed_scheduler.cc
         query_phases.cc
         query_aggregate.cc
         shared_state.cc
-        worker_p2p.cc
+        shared_state_factory.cc
         ${AZURE_BACKEND_SOURCES})
+
+add_executable(coordinator
+        coordinator.cpp
+        hybrid_coordinator.cc
+        ${NETWORKED_COMMON_SOURCES})
 target_include_directories(coordinator PUBLIC util .)
 target_link_libraries(coordinator PUBLIC CURL::libcurl util_debug azure-storage-lite Threads::Threads)
 
 add_executable(worker
         worker.cpp
-        CurlEasyPtr.cpp
+        worker_session.cc
         distributed_scheduler.cc
-        query_phases.cc
-        query_aggregate.cc
-        shared_state.cc
         worker_p2p.cc
-        ${AZURE_BACKEND_SOURCES})
+        ${NETWORKED_COMMON_SOURCES})
 target_include_directories(worker PUBLIC util .)
 target_link_libraries(worker PUBLIC CURL::libcurl util_debug azure-storage-lite Threads::Threads)
+
+# Live smoke test for the Azure conditional-write (CAS) primitives. Needs real
+# credentials in the environment, so it is built but not part of `ctest` (which
+# must stay offline). Run manually: see tools/azure_cas_smoke.cpp.
+add_executable(azure_cas_smoke
+        tools/azure_cas_smoke.cpp
+        AzureBlobClient.cpp
+        CurlEasyPtr.cpp)
+target_include_directories(azure_cas_smoke PUBLIC util .)
+target_link_libraries(azure_cas_smoke PUBLIC CURL::libcurl util_debug azure-storage-lite Threads::Threads)
 
 # Unit tests for the pure logic (domain extraction, hashing, shared state,
 # task encoding). No network or curl involved.

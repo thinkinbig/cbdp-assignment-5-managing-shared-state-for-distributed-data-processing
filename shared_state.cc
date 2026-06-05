@@ -1,5 +1,7 @@
 #include "shared_state.hh"
 
+#include "shared_state_etag.hh"
+
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
@@ -60,8 +62,8 @@ Result<> LocalFileSharedState::put( const std::string& key, std::string_view dat
          out.write( data.data(), static_cast<std::streamsize>( data.size() ) );
       }
       fs::rename( tmp, path );
-      const auto etag = compute_etag( data );
-      const auto etag_file = fs::path( dir_ ) / etag_path( key );
+      const auto etag = shared_state_compute_etag( data );
+      const auto etag_file = fs::path( dir_ ) / shared_state_etag_sidecar_key( key );
       {
          std::ofstream out( etag_file, std::ios::binary | std::ios::trunc );
          if ( !out ) throw std::runtime_error( "cannot write etag for '" + key + "'" );
@@ -98,18 +100,10 @@ Result<std::vector<std::string>> LocalFileSharedState::list( const std::string& 
    } );
 }
 
-std::string LocalFileSharedState::compute_etag( std::string_view data )
+std::string LocalFileSharedState::etag_path( const std::string& key )
 {
-   uint64_t hash = 14695981039346656037ULL;
-   for ( char ch : data ) {
-      const unsigned char c = static_cast<unsigned char>( ch );
-      hash ^= c;
-      hash *= 1099511628211ULL;
-   }
-   return std::to_string( hash );
+   return shared_state_etag_sidecar_key( key );
 }
-
-std::string LocalFileSharedState::etag_path( const std::string& key ) { return key + ".etag"; }
 
 Result<> LocalFileSharedState::put_if_absent( const std::string& key, std::string_view data )
 {
@@ -137,7 +131,7 @@ Result<> LocalFileSharedState::put_if_absent( const std::string& key, std::strin
       }
       ::close( fd );
       // Best-effort etag sidecar; get_with_etag recomputes from data when absent.
-      const auto etag = compute_etag( data );
+      const auto etag = shared_state_compute_etag( data );
       std::ofstream out( fs::path( dir_ ) / etag_path( key ), std::ios::binary | std::ios::trunc );
       if ( out ) out.write( etag.data(), static_cast<std::streamsize>( etag.size() ) );
    } );
@@ -167,7 +161,7 @@ Result<BlobWithEtag> LocalFileSharedState::get_with_etag( const std::string& key
          ess << et.rdbuf();
          etag = std::move( ess ).str();
       } else {
-         etag = compute_etag( data );
+         etag = shared_state_compute_etag( data );
       }
       return BlobWithEtag { std::move( data ), std::move( etag ) };
    } );
