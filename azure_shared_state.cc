@@ -41,6 +41,10 @@ Result<> AzureBlobSharedState::put( const std::string& key, std::string_view dat
       std::stringstream stream;
       stream.write( data.data(), static_cast<std::streamsize>( data.size() ) );
       client_.uploadStringStream( key, stream );
+      const auto etag = compute_etag( data );
+      std::stringstream etag_stream;
+      etag_stream << etag;
+      client_.uploadStringStream( etag_key( key ), etag_stream );
    } );
 }
 
@@ -57,6 +61,55 @@ Result<std::vector<std::string>> AzureBlobSharedState::list( const std::string& 
          if ( name.rfind( prefix, 0 ) == 0 ) keys.push_back( std::move( name ) );
       }
       return keys;
+   } );
+}
+
+std::string AzureBlobSharedState::compute_etag( std::string_view data )
+{
+   uint64_t hash = 14695981039346656037ULL;
+   for ( char ch : data ) {
+      const unsigned char c = static_cast<unsigned char>( ch );
+      hash ^= c;
+      hash *= 1099511628211ULL;
+   }
+   return std::to_string( hash );
+}
+
+std::string AzureBlobSharedState::etag_key( const std::string& key ) { return key + ".etag"; }
+
+Result<> AzureBlobSharedState::put_if_absent( const std::string& key, std::string_view data )
+{
+   if ( client_.blobExists( key ) ) return Err( Error::conflict( "key already exists: " + key ) );
+   return put( key, data );
+}
+
+Result<> AzureBlobSharedState::put_if_match( const std::string& key, std::string_view data, std::string_view etag )
+{
+   auto current = get_with_etag( key );
+   if ( !current ) return Err( std::move( current ).error() );
+   if ( current->etag != etag ) return Err( Error::conflict( "etag mismatch for key: " + key ) );
+   return put( key, data );
+}
+
+Result<BlobWithEtag> AzureBlobSharedState::get_with_etag( const std::string& key )
+{
+   return time_op( get_stats_, [&] {
+      auto data = std::move( client_.downloadStringStream( key ) ).str();
+      std::string etag;
+      if ( client_.blobExists( etag_key( key ) ) ) {
+         etag = std::move( client_.downloadStringStream( etag_key( key ) ) ).str();
+      } else {
+         etag = compute_etag( data );
+      }
+      return BlobWithEtag { std::move( data ), std::move( etag ) };
+   } );
+}
+
+Result<> AzureBlobSharedState::remove( const std::string& key )
+{
+   return time_op( put_stats_, [&] {
+      if ( client_.blobExists( key ) ) client_.deleteBlob( key );
+      if ( client_.blobExists( etag_key( key ) ) ) client_.deleteBlob( etag_key( key ) );
    } );
 }
 

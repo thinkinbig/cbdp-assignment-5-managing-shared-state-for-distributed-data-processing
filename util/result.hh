@@ -15,6 +15,7 @@ struct Error {
       Io,         ///< syscall / socket / libcurl failure (exception from util/)
       Protocol,   ///< wire-format violation (oversized frame, bad framing)
       Parse,      ///< payload contents could not be interpreted
+      Conflict,   ///< conditional write failed (key exists / etag mismatch)
    };
 
    Kind kind;
@@ -23,6 +24,7 @@ struct Error {
    static Error io( std::string msg ) { return { Kind::Io, std::move( msg ) }; }
    static Error protocol( std::string msg ) { return { Kind::Protocol, std::move( msg ) }; }
    static Error parse( std::string msg ) { return { Kind::Parse, std::move( msg ) }; }
+   static Error conflict( std::string msg ) { return { Kind::Conflict, std::move( msg ) }; }
 
    [[nodiscard]] const char* kind_str() const noexcept
    {
@@ -30,6 +32,7 @@ struct Error {
          case Kind::Io: return "io";
          case Kind::Protocol: return "protocol";
          case Kind::Parse: return "parse";
+         case Kind::Conflict: return "conflict";
       }
       return "unknown";
    }

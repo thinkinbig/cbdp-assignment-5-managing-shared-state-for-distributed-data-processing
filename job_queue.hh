@@ -67,6 +67,21 @@ public:
       }
    }
 
+   /// Hybrid coordinator path: enqueue merge jobs after the aggregate barrier.
+   void open_merge_phase()
+   {
+      if ( phase_ != Phase::Aggregate ) return;
+      phase_ = Phase::Merge;
+      pending_.clear();
+      inflight_.clear();
+      for ( size_t k = 0; k < num_subpartitions_; ++k ) {
+         Task task;
+         task.type = TaskType::Merge;
+         task.subpartition = k;
+         pending_.push_back( std::move( task ) );
+      }
+   }
+
 private:
    void maybe_advance()
    {

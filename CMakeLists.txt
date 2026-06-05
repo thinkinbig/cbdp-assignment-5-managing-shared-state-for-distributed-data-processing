@@ -31,21 +31,25 @@ set(AZURE_BACKEND_SOURCES
 add_executable(coordinator
         coordinator.cpp
         CurlEasyPtr.cpp
+        distributed_scheduler.cc
         query_phases.cc
         query_aggregate.cc
         shared_state.cc
+        worker_p2p.cc
         ${AZURE_BACKEND_SOURCES})
-target_include_directories(coordinator PUBLIC util)
+target_include_directories(coordinator PUBLIC util .)
 target_link_libraries(coordinator PUBLIC CURL::libcurl util_debug azure-storage-lite Threads::Threads)
 
 add_executable(worker
         worker.cpp
         CurlEasyPtr.cpp
+        distributed_scheduler.cc
         query_phases.cc
         query_aggregate.cc
         shared_state.cc
+        worker_p2p.cc
         ${AZURE_BACKEND_SOURCES})
-target_include_directories(worker PUBLIC util)
+target_include_directories(worker PUBLIC util .)
 target_link_libraries(worker PUBLIC CURL::libcurl util_debug azure-storage-lite Threads::Threads)
 
 # Unit tests for the pure logic (domain extraction, hashing, shared state,
@@ -53,8 +57,10 @@ target_link_libraries(worker PUBLIC CURL::libcurl util_debug azure-storage-lite 
 enable_testing()
 add_executable(unit_tests
         tests/unit_tests.cc
+        distributed_scheduler.cc
         query_phases.cc
-        shared_state.cc)
+        shared_state.cc
+        worker_p2p.cc)
 target_include_directories(unit_tests PUBLIC util .)
-target_link_libraries(unit_tests PUBLIC Threads::Threads)
+target_link_libraries(unit_tests PUBLIC util_debug Threads::Threads)
 add_test(NAME unit_tests COMMAND unit_tests)

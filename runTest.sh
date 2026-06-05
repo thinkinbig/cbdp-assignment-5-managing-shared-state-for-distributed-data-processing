@@ -83,4 +83,13 @@ sleep 0.2
 "$BUILD/worker" localhost $PORT >/dev/null 2>&1 &   # late joiner
 wait $C; check "resilience+elasticity"
 
+echo "[4] hybrid scheduler: 4 workers, N=8"
+PORT=$((PORT+1))
+export CBDP_SCHEDULER_MODE=hybrid
+"$BUILD/coordinator" "$FILELIST" $PORT 8 > /tmp/runtest_out.txt 2>/dev/null &
+C=$!; sleep 0.3
+for _ in 1 2 3 4; do "$BUILD/worker" localhost $PORT >/dev/null 2>&1 & done
+wait $C; check "hybrid"
+unset CBDP_SCHEDULER_MODE
+
 echo "All tests passed."

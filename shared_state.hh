@@ -9,7 +9,15 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 #include <vector>
+
+/// Blob payload plus opaque etag for compare-and-swap updates.
+struct BlobWithEtag
+{
+   std::string data;
+   std::string etag;
+};
 
 /// Abstraction over the shared state used to exchange intermediate aggregates
 /// between the two worker phases. Keys are flat names (e.g. `aggregated.3.7`).
@@ -39,6 +47,18 @@ public:
 
    /// List all keys that start with \p prefix.
    [[nodiscard]] virtual Result<std::vector<std::string>> list( const std::string& prefix ) = 0;
+
+   /// Create \p key only if absent. `Conflict` if the key already exists.
+   [[nodiscard]] virtual Result<> put_if_absent( const std::string& key, std::string_view data ) = 0;
+
+   /// Overwrite \p key only if its current etag matches \p etag. `Conflict` on mismatch.
+   [[nodiscard]] virtual Result<> put_if_match( const std::string& key, std::string_view data, std::string_view etag ) = 0;
+
+   /// Read blob and etag. `Io` if missing.
+   [[nodiscard]] virtual Result<BlobWithEtag> get_with_etag( const std::string& key ) = 0;
+
+   /// Delete \p key if present. No error if already absent.
+   [[nodiscard]] virtual Result<> remove( const std::string& key ) = 0;
 
    /// Establish backend connections (TLS handshake, auth, client thread pool)
    /// before the first real op, so the first put/get on a worker does not pay
@@ -93,6 +113,14 @@ public:
    [[nodiscard]] Result<> put( const std::string& key, std::string_view data ) override;
    [[nodiscard]] Result<std::string> get( const std::string& key ) override;
    [[nodiscard]] Result<std::vector<std::string>> list( const std::string& prefix ) override;
+   [[nodiscard]] Result<> put_if_absent( const std::string& key, std::string_view data ) override;
+   [[nodiscard]] Result<> put_if_match( const std::string& key, std::string_view data, std::string_view etag ) override;
+   [[nodiscard]] Result<BlobWithEtag> get_with_etag( const std::string& key ) override;
+   [[nodiscard]] Result<> remove( const std::string& key ) override;
+
+private:
+   [[nodiscard]] static std::string compute_etag( std::string_view data );
+   [[nodiscard]] static std::string etag_path( const std::string& key );
 };
 
 /// Resolve the shared-state directory used by coordinator and workers from the

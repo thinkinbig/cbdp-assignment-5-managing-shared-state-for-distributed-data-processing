@@ -7,6 +7,8 @@
 #include "job_queue.hh"
 #include "line_stream.hh"
 #include "query_phases.hh"
+#include "scheduler_keys.hh"
+#include "scheduler_protocol.hh"
 #include "shared_state.hh"
 #include "state_keys.hh"
 #include "task.hh"
@@ -183,6 +185,60 @@ void test_shared_state_round_trip()
    std::filesystem::remove_all( dir, ec );
 }
 
+void test_shared_state_conditional_ops()
+{
+   const auto dir = std::filesystem::temp_directory_path() / "cbdp_unit_test_cond";
+   LocalFileSharedState shared( dir.string() );
+   CHECK( static_cast<bool>( shared.reset() ) );
+
+   CHECK( static_cast<bool>( shared.put_if_absent( "claim.A.0", "worker1\t1\t2" ) ) );
+   auto conflict = shared.put_if_absent( "claim.A.0", "worker2\t3\t4" );
+   CHECK( !conflict );
+   CHECK( conflict.error().kind == Error::Kind::Conflict );
+
+   auto with_etag = shared.get_with_etag( "claim.A.0" );
+   CHECK( static_cast<bool>( with_etag ) );
+   CHECK( with_etag->data == "worker1\t1\t2" );
+   CHECK( !with_etag->etag.empty() );
+
+   CHECK( static_cast<bool>( shared.put_if_match( "claim.A.0", "worker1\t9\t10", with_etag->etag ) ) );
+   auto stale = shared.put_if_match( "claim.A.0", "bad", with_etag->etag );
+   CHECK( !stale );
+   CHECK( stale.error().kind == Error::Kind::Conflict );
+
+   CHECK( static_cast<bool>( shared.remove( "claim.A.0" ) ) );
+   CHECK( !shared.get( "claim.A.0" ) );
+
+   std::error_code ec;
+   std::filesystem::remove_all( dir, ec );
+}
+
+void test_scheduler_protocol_parse()
+{
+   const auto ack_line = encode_hello_ack( 3, "aggregate", { { "h1", "111" }, { "h2", "222" } } );
+   auto ack = parse_hello_ack( ack_line );
+   CHECK( static_cast<bool>( ack ) );
+   CHECK( ack->worker_id == 3 );
+   CHECK( ack->phase == "aggregate" );
+   CHECK( ack->peers.size() == 2 );
+
+   auto phase = parse_phase_push( "PHASE\tmerge" );
+   CHECK( static_cast<bool>( phase ) );
+   CHECK( *phase == "merge" );
+
+   auto done = parse_done_aggregate( "DONE\tA\t7" );
+   CHECK( static_cast<bool>( done ) );
+   CHECK( *done == 7 );
+}
+
+void test_scheduler_keys_format()
+{
+   CHECK( pending_aggregate_key( 4 ) == "jobs.pending.A.4" );
+   CHECK( claim_aggregate_key( 4 ) == "jobs.claim.A.4" );
+   CHECK( done_aggregate_key( 4 ) == "jobs.done.A.4" );
+   CHECK( format_claim_value( 2, 100, 200 ) == "2\t100\t200" );
+}
+
 void test_run_merge()
 {
    const auto dir = std::filesystem::temp_directory_path() / "cbdp_unit_test_merge";
@@ -219,6 +275,9 @@ int main()
    test_line_stream_chunk_boundaries();
    test_job_queue_barrier();
    test_shared_state_round_trip();
+   test_shared_state_conditional_ops();
+   test_scheduler_protocol_parse();
+   test_scheduler_keys_format();
    test_run_merge();
 
    if ( failures == 0 ) {

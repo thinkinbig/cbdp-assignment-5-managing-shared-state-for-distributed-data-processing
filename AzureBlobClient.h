@@ -51,6 +51,9 @@ class AzureBlobClient {
 
    /// List all blobs in the container
    std::vector<std::string> listBlobs();
+
+   /// Return true if \p blobName exists in the current container.
+   bool blobExists(const std::string& blobName);
 };
 
 #endif

@@ -85,6 +85,17 @@ std::stringstream AzureBlobClient::downloadStringStream(const std::string& blobN
    return result;
 }
 
+bool AzureBlobClient::blobExists(const std::string& blobName)
+// Return true if the blob exists
+{
+   try {
+      (void)downloadStringStream(blobName);
+      return true;
+   } catch (const std::runtime_error&) {
+      return false;
+   }
+}
+
 std::vector<std::string> AzureBlobClient::listBlobs()
 // List all blobs in the container
 {
