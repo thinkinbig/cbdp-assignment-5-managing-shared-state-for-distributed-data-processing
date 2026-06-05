@@ -118,13 +118,13 @@ workers download via curl. **Deploy:** `./deployAzure.sh --blob-input` (one-time
 | Wall-clock | ~80 s | ~63–81 s (run-to-run variance) |
 | Correctness | matches `result.txt` | matches `result.txt` |
 
-(These wall-clocks are from earlier, probe-inflated runs; the corrected breakdown is ~39 s, §1(v).
+(These wall-clocks are from earlier, probe-inflated runs; the corrected breakdown is ~39 s, §2(v).
 The point stands: HTTP vs blob input land in the same range, so the input origin is not the lever.)
 
 **Why pre-uploading does not help — now answered with data.** Co-locating the input in
 `swedencentral` only shortens the *download+parse* slice, which §1(i) measures at just
 **~0.1–0.2 s per partition** — a tiny fraction of the run. The wall-clock is governed by the
-**ACI worker cold-start** (~31 s, §1(v)), which is identical regardless of where the input lives.
+**ACI worker cold-start** (~31 s, §2(v)), which is identical regardless of where the input lives.
 So changing the input origin moves a small, non-dominant term and leaves the wall-clock
 essentially unchanged.
 
@@ -184,7 +184,7 @@ primes auth, but `azure-storage-lite` opens a fresh connection for the first upl
 aggregate phase is bounded by the **busiest worker** — partitions split 15/19/25/41 because the
 worker that connected first (within the 2.7 s arrival window) grabbed more while the others were
 still booting. Both are minor. **The wall-clock is overwhelmingly the ACI container cold-start
-(§1(v)), not blob I/O, dispatch, or load balance.**
+(§2(v)), not blob I/O, dispatch, or load balance.**
 
 ---
 
@@ -264,29 +264,55 @@ pre-pulled image, or a warm worker pool.
 Top domains (`go.mail 1050248`, `smeshariki.ru 811723`, `yandex.ru 565057`, …) match
 `result.txt` byte-for-byte.
 
-### (vi) Load balancing: dynamic pull scheduling
+### (vi) Load balancing: central vs. hybrid scheduling
 
-We do **not** statically assign partitions to workers. The coordinator holds one central
-work queue (`JobQueue`) and a worker is handed its next task **only when it reports the previous
-one done** (`checkout` on completion). Idle workers therefore pull work on demand: a fast worker
-drains more jobs, a slow or late one fewer, and a stuck/killed one's job is reclaimed and
-re-dispatched. This is **demand-driven self-scheduling (a master–worker task farm) — the
-centralized cousin of work-stealing**: it shares work-stealing's load-balancing principle
-(idle workers acquire work, so skew is absorbed automatically) but the mechanism is a single
-pull queue, not per-worker deques with peer-to-peer stealing. Classic work-stealing decentralizes
-precisely to avoid contention on a shared queue; here there are only a handful of workers over
-TCP and the bottleneck is container cold-start, so a central queue has no contention to speak of
-and is the simpler, fitter choice.
+We implement two scheduler modes, selectable at deploy time:
 
-This matters because the clickbench domain distribution is **highly skewed**, so any *static*
-hash/range assignment of partitions to workers would leave some workers overloaded and others
-idle, and could not adapt to workers that join late or die — exactly the cases the pull queue
-handles for free. The residual imbalance we do see (partitions split 15/19/25/41 in §1(i)) is
-**not** a balancing-algorithm deficiency but a connect-order effect: the worker that connects
-first, during the ~2.7 s arrival window, grabs more jobs while the others are still booting. It
-costs ~2 s on a 39 s, cold-start-dominated run, so we deliberately leave it: finer task
-granularity or a quorum-before-dispatch wait would trade it for object-overhead or idle waiting
-with no net gain (cf. §2(ii)).
+#### Central (default, measured in this report)
+
+The coordinator holds one central work queue (`JobQueue`) and a worker is handed its next task
+**only when it reports the previous one done** (`checkout` on completion). Idle workers pull
+work on demand: a fast worker drains more jobs, a slow or late one fewer, and a stuck/killed
+one's job is reclaimed and re-dispatched. This is **demand-driven self-scheduling (a master–worker
+task farm)** — it shares work-stealing's load-balancing principle (idle workers acquire work, so
+skew is absorbed automatically) but the mechanism is a single pull queue, not per-worker deques
+with peer-to-peer stealing.
+
+Central is the simpler, fitter choice *at this scale*: with only a handful of workers over TCP
+and the bottleneck being container cold-start (§2(v)), a central queue has no contention to
+speak of. Measured performance: central and hybrid are within noise (§1 reports central; a
+local 16-worker run shows hybrid at 3.54 s vs. central 3.40 s). The residual imbalance we do
+see (partitions split 15/19/25/41 in §1(i)) is **not** a balancing-algorithm deficiency but a
+connect-order effect: the worker that connects first during the ~2.7 s arrival window grabs more
+jobs while the others are still booting. It costs ~2 s on a 39 s run, and finer task granularity
+or a quorum-before-dispatch wait would trade it for object-overhead with no net gain (cf. §2(ii)).
+
+#### Hybrid (extension, enabled with `CBDP_SCHEDULER_MODE=hybrid`)
+
+For larger deployments, we provide a **decentralized work-stealing** variant:
+- Workers claim batches of Partitions atomically from shared state (using linearizable
+  compare-and-swap: `If-None-Match: *` on Azure, `O_CREAT|O_EXCL` on local). The CAS
+  guarantee means exactly one worker claims each Partition, making the claim **exactly-once**.
+- Idle workers steal work from peers' local deques via P2P RPC, with loss-free shedding
+  (republish to shared state *before* releasing the claim, so a lost steal reply never orphans work).
+- The coordinator is removed from the per-Partition dispatch path — it only bootstrap,
+  detects the aggregate barrier (by counting `DONE`s and expired-claim reclaim), and assigns
+  coarse Merge tasks.
+
+Hybrid's advantage is *architectural*, not throughput at this scale: it removes the coordinator
+from the hot Aggregate path and allows idle workers to rebalance directly, without round-tripping
+through a central event loop. This becomes visible with many Partitions or when the coordinator
+is a bottleneck. The price: hybrid anchors correctness's efficiency on linearizable CAS, so
+workers partitioned from the store cannot proceed (availability under partition, recovered after
+lease TTL). More details: [`docs/scheduler-central-to-hybrid.md`](docs/scheduler-central-to-hybrid.md).
+
+#### Why the clickbench domain distribution matters
+
+The distribution is **highly skewed** — `go.mail` appears ~1M times, others far fewer. Any
+*static* hash/range assignment of partitions to workers would leave some overloaded and others
+idle, and could not adapt to workers joining late or dying. Both central and hybrid handle this
+for free: central via the pull queue's greedy dispatch, hybrid via peer stealing. Neither
+requires knowledge of the data distribution ahead of time.
 
 ---
 
