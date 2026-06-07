@@ -16,7 +16,6 @@
 #include <cstring>
 #include <filesystem>
 #include <iostream>
-#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -215,20 +214,28 @@ void test_shared_state_conditional_ops()
 
 void test_scheduler_protocol_parse()
 {
-   const auto ack_line = encode_hello_ack( 3, "aggregate", { { "h1", "111" }, { "h2", "222" } } );
+   const auto ack_line = encode_hello_ack( 3, 42, "aggregate", { { "h1", "111" }, { "h2", "222" } } );
    auto ack = parse_hello_ack( ack_line );
    CHECK( static_cast<bool>( ack ) );
    CHECK( ack->worker_id == 3 );
+    CHECK( ack->epoch == 42 );
    CHECK( ack->phase == "aggregate" );
    CHECK( ack->peers.size() == 2 );
 
-   auto phase = parse_phase_push( "PHASE\tmerge" );
+   auto phase = parse_phase_push( "PHASE\t7\tmerge" );
    CHECK( static_cast<bool>( phase ) );
-   CHECK( *phase == "merge" );
+   CHECK( phase->epoch == 7 );
+   CHECK( phase->phase == "merge" );
 
-   auto done = parse_done_aggregate( "DONE\tA\t7" );
+   auto done = parse_done_aggregate( "DONE\tA\t7\t9" );
    CHECK( static_cast<bool>( done ) );
-   CHECK( *done == 7 );
+   CHECK( done->epoch == 7 );
+   CHECK( done->partition_id == 9 );
+
+   auto hb = parse_heartbeat( "HEARTBEAT\t5\t11" );
+   CHECK( static_cast<bool>( hb ) );
+   CHECK( hb->worker_id == 5 );
+   CHECK( hb->epoch == 11 );
 }
 
 void test_scheduler_keys_format()
@@ -236,6 +243,18 @@ void test_scheduler_keys_format()
    CHECK( pending_aggregate_key( 4 ) == "jobs.pending.A.4" );
    CHECK( claim_aggregate_key( 4 ) == "jobs.claim.A.4" );
    CHECK( done_aggregate_key( 4 ) == "jobs.done.A.4" );
+   auto parsed = parse_scheduler_key_id( "jobs.done.A.4" );
+   CHECK( parsed && *parsed == 4 );
+   CHECK( !parse_scheduler_key_id( "jobs.done.A." ) );
+   CHECK( !parse_scheduler_key_id( "jobs.done.A.bad" ) );
+   CHECK( !parse_scheduler_key_id( "jobsdoneA4" ) );
+   const auto leader = format_coord_leader_value( "coord-a", 17, 123456 );
+   auto leader_parsed = parse_coord_leader_record( leader );
+   CHECK( leader_parsed );
+   CHECK( leader_parsed->leader_id == "coord-a" );
+   CHECK( leader_parsed->epoch == 17 );
+   CHECK( !coord_leader_lease_expired( leader, 123455 ) );
+   CHECK( coord_leader_lease_expired( leader, 123457 ) );
    CHECK( format_claim_value( 2, 100, 200 ) == "2\t100\t200" );
 }
 

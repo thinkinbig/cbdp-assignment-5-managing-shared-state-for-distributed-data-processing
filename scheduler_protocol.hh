@@ -1,7 +1,6 @@
 #pragma once
 
 #include "result.hh"
-#include "task.hh"
 
 #include <chrono>
 #include <cstdlib>
@@ -42,6 +41,7 @@ struct PeerEndpoint
 struct HelloAck
 {
    int worker_id = 0;
+   uint64_t epoch = 0;
    std::string phase;
    std::vector<PeerEndpoint> peers;
 };
@@ -52,10 +52,11 @@ struct HelloAck
           + '\t' + std::string( p2p_port );
 }
 
-[[nodiscard]] inline std::string encode_hello_ack( int worker_id, std::string_view phase,
+[[nodiscard]] inline std::string encode_hello_ack( int worker_id, uint64_t epoch, std::string_view phase,
                                                    const std::vector<PeerEndpoint>& peers )
 {
-   std::string out = "HELLO_ACK\t" + std::to_string( worker_id ) + '\t' + std::string( phase );
+   std::string out = "HELLO_ACK\t" + std::to_string( worker_id ) + '\t' + std::to_string( epoch ) + '\t'
+                     + std::string( phase );
    for ( const auto& p : peers ) {
       out += '\t';
       out += p.host;
@@ -65,14 +66,20 @@ struct HelloAck
    return out;
 }
 
-[[nodiscard]] inline std::string encode_phase_push( std::string_view phase ) { return "PHASE\t" + std::string( phase ); }
-
-[[nodiscard]] inline std::string encode_done_aggregate( size_t partition_id )
+[[nodiscard]] inline std::string encode_phase_push( uint64_t epoch, std::string_view phase )
 {
-   return "DONE\tA\t" + std::to_string( partition_id );
+   return "PHASE\t" + std::to_string( epoch ) + '\t' + std::string( phase );
 }
 
-[[nodiscard]] inline std::string encode_heartbeat( int worker_id ) { return "HEARTBEAT\t" + std::to_string( worker_id ); }
+[[nodiscard]] inline std::string encode_done_aggregate( uint64_t epoch, size_t partition_id )
+{
+   return "DONE\tA\t" + std::to_string( epoch ) + '\t' + std::to_string( partition_id );
+}
+
+[[nodiscard]] inline std::string encode_heartbeat( int worker_id, uint64_t epoch )
+{
+   return "HEARTBEAT\t" + std::to_string( worker_id ) + '\t' + std::to_string( epoch );
+}
 
 namespace sched_detail {
 [[nodiscard]] inline std::string_view next_field( std::string_view& rest )
@@ -95,14 +102,26 @@ namespace sched_detail {
    if ( sched_detail::next_field( rest ) != "HELLO_ACK" ) return Err( Error::protocol( "expected HELLO_ACK" ) );
    HelloAck ack;
    auto id = sched_detail::next_field( rest );
-   auto phase = sched_detail::next_field( rest );
-   if ( id.empty() || phase.empty() ) return Err( Error::protocol( "malformed HELLO_ACK" ) );
+   auto epoch_or_phase = sched_detail::next_field( rest );
+   if ( id.empty() || epoch_or_phase.empty() ) return Err( Error::protocol( "malformed HELLO_ACK" ) );
    try {
       ack.worker_id = std::stoi( std::string( id ) );
    } catch ( ... ) {
       return Err( Error::parse( "HELLO_ACK worker_id" ) );
    }
-   ack.phase = std::string( phase );
+   auto phase = sched_detail::next_field( rest );
+   if ( phase.empty() ) {
+      // Backward compatibility: HELLO_ACK\t<id>\t<phase>\t...
+      ack.phase = std::string( epoch_or_phase );
+      ack.epoch = 0;
+   } else {
+      try {
+         ack.epoch = static_cast<uint64_t>( std::stoull( std::string( epoch_or_phase ) ) );
+      } catch ( ... ) {
+         return Err( Error::parse( "HELLO_ACK epoch" ) );
+      }
+      ack.phase = std::string( phase );
+   }
    while ( !rest.empty() ) {
       auto peer = sched_detail::next_field( rest );
       auto colon = peer.find( ':' );
@@ -112,24 +131,87 @@ namespace sched_detail {
    return ack;
 }
 
-[[nodiscard]] inline Result<std::string> parse_phase_push( std::string_view line )
+struct PhasePush
+{
+   uint64_t epoch = 0;
+   std::string phase;
+};
+
+[[nodiscard]] inline Result<PhasePush> parse_phase_push( std::string_view line )
 {
    std::string_view rest = line;
    if ( sched_detail::next_field( rest ) != "PHASE" ) return Err( Error::protocol( "expected PHASE" ) );
    if ( rest.empty() ) return Err( Error::protocol( "missing phase" ) );
-   return std::string( rest );
+   auto f1 = sched_detail::next_field( rest );
+   if ( rest.empty() ) {
+      // Backward compatibility: PHASE\t<phase>
+      return PhasePush { 0, std::string( f1 ) };
+   }
+   try {
+      const auto epoch = static_cast<uint64_t>( std::stoull( std::string( f1 ) ) );
+      return PhasePush { epoch, std::string( rest ) };
+   } catch ( ... ) {
+      return Err( Error::parse( "PHASE epoch" ) );
+   }
 }
 
-[[nodiscard]] inline Result<size_t> parse_done_aggregate( std::string_view line )
+struct DoneAggregate
+{
+   uint64_t epoch = 0;
+   size_t partition_id = 0;
+};
+
+[[nodiscard]] inline Result<DoneAggregate> parse_done_aggregate( std::string_view line )
 {
    std::string_view rest = line;
    if ( sched_detail::next_field( rest ) != "DONE" ) return Err( Error::protocol( "expected DONE" ) );
    if ( sched_detail::next_field( rest ) != "A" ) return Err( Error::protocol( "expected DONE A" ) );
-   if ( rest.empty() ) return Err( Error::protocol( "missing partition id" ) );
+   if ( rest.empty() ) return Err( Error::protocol( "missing DONE fields" ) );
+   auto f1 = sched_detail::next_field( rest );
+   if ( rest.empty() ) {
+      // Backward compatibility: DONE\tA\t<pid>
+      try {
+         return DoneAggregate { 0, static_cast<size_t>( std::stoull( std::string( f1 ) ) ) };
+      } catch ( ... ) {
+         return Err( Error::parse( "DONE partition id" ) );
+      }
+   }
    try {
-      return static_cast<size_t>( std::stoull( std::string( rest ) ) );
+      const auto epoch = static_cast<uint64_t>( std::stoull( std::string( f1 ) ) );
+      const auto pid = static_cast<size_t>( std::stoull( std::string( rest ) ) );
+      return DoneAggregate { epoch, pid };
    } catch ( ... ) {
-      return Err( Error::parse( "DONE partition id" ) );
+      return Err( Error::parse( "DONE epoch/pid" ) );
+   }
+}
+
+struct Heartbeat
+{
+   int worker_id = 0;
+   uint64_t epoch = 0;
+};
+
+[[nodiscard]] inline Result<Heartbeat> parse_heartbeat( std::string_view line )
+{
+   std::string_view rest = line;
+   if ( sched_detail::next_field( rest ) != "HEARTBEAT" ) return Err( Error::protocol( "expected HEARTBEAT" ) );
+   auto id = sched_detail::next_field( rest );
+   if ( id.empty() ) return Err( Error::protocol( "missing HEARTBEAT worker id" ) );
+   Heartbeat heartbeat;
+   try {
+      heartbeat.worker_id = std::stoi( std::string( id ) );
+   } catch ( ... ) {
+      return Err( Error::parse( "HEARTBEAT worker id" ) );
+   }
+   if ( rest.empty() ) {
+      heartbeat.epoch = 0;
+      return heartbeat;
+   }
+   try {
+      heartbeat.epoch = static_cast<uint64_t>( std::stoull( std::string( rest ) ) );
+      return heartbeat;
+   } catch ( ... ) {
+      return Err( Error::parse( "HEARTBEAT epoch" ) );
    }
 }
 

@@ -45,7 +45,7 @@ int main( int argc, char* argv[] )
    while ( sock ) {
       ever_connected = true;
       run_worker_session( *sock, curl, *shared );
-      sock = connect_to_coordinator( std::chrono::seconds { 3 } );
+      sock = connect_to_coordinator( std::chrono::seconds { 120 } );
    }
    if ( !ever_connected ) std::cerr << "connect() failed, coordinator unreachable" << std::endl;
 

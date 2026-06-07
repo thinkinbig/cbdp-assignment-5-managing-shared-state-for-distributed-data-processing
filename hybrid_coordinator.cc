@@ -29,18 +29,13 @@ void reclaim_expired_claims( SharedState& shared, const std::vector<std::string>
       if ( !blob ) continue;
       if ( !claim_lease_expired( *blob, now_ms ) ) continue;
 
-      const auto dot = claim_key.rfind( '.' );
-      if ( dot == std::string::npos ) continue;
-      size_t pid = 0;
-      try {
-         pid = static_cast<size_t>( std::stoull( claim_key.substr( dot + 1 ) ) );
-      } catch ( ... ) {
-         continue;
-      }
-      if ( shared.get( done_aggregate_key( pid ) ) ) continue;
+      const auto pid = parse_scheduler_key_id( claim_key );
+      if ( !pid ) continue;
+      if ( shared.get( done_aggregate_key( *pid ) ) ) continue;
       (void)shared.remove( claim_key );
-      if ( pid < urls.size() ) {
-         (void)shared.put_if_absent( pending_aggregate_key( pid ), encode_aggregate( pid, num_subpartitions, urls[pid] ) );
+      if ( *pid < urls.size() ) {
+         (void)shared.put_if_absent( pending_aggregate_key( *pid ),
+                                     encode_aggregate( *pid, num_subpartitions, urls[*pid] ) );
       }
    }
 }

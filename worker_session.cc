@@ -25,6 +25,7 @@ struct CoordInbox
 {
    std::mutex mu;
    std::string phase { "aggregate" };
+   uint64_t epoch = 0;
 };
 
 void central_assignment_loop( TCPSocket& sock, CurlEasyPtr& curl, SharedState& shared, LengthPrefixDecoder& inbound,
@@ -70,7 +71,8 @@ void central_assignment_loop( TCPSocket& sock, CurlEasyPtr& curl, SharedState& s
             if ( inbox ) {
                if ( auto phase = parse_phase_push( frame ); phase ) {
                   const std::lock_guard lock( inbox->mu );
-                  inbox->phase = *phase;
+                  inbox->phase = phase->phase;
+                  inbox->epoch = phase->epoch;
                }
             }
             continue;
@@ -132,7 +134,12 @@ void hybrid_aggregate_loop( TCPSocket& sock, CurlEasyPtr& curl, SharedState& sha
 
       const auto now = std::chrono::steady_clock::now();
       if ( now - last_heartbeat >= renew_interval ) {
-         (void)write_length_prefixed( sock, std::string_view { encode_heartbeat( worker_id ) } );
+         uint64_t epoch = 0;
+         {
+            const std::lock_guard lock( inbox.mu );
+            epoch = inbox.epoch;
+         }
+         (void)write_length_prefixed( sock, std::string_view { encode_heartbeat( worker_id, epoch ) } );
          last_heartbeat = now;
       }
       if ( now - last_renew >= renew_interval ) {
@@ -161,7 +168,12 @@ void hybrid_aggregate_loop( TCPSocket& sock, CurlEasyPtr& curl, SharedState& sha
          return;
       }
 
-      if ( auto r = write_length_prefixed( sock, std::string_view { encode_done_aggregate( current->partition_id ) } );
+      uint64_t epoch = 0;
+      {
+         const std::lock_guard lock( inbox.mu );
+         epoch = inbox.epoch;
+      }
+      if ( auto r = write_length_prefixed( sock, std::string_view { encode_done_aggregate( epoch, current->partition_id ) } );
            !r ) {
          std::cerr << "done notify(" << r.error().kind_str() << "): " << r.error().message << std::endl;
          p2p.stop_listener();
@@ -228,6 +240,7 @@ void run_worker_session( TCPSocket& sock, CurlEasyPtr& curl, SharedState& shared
 
    CoordInbox inbox;
    inbox.phase = ack->phase;
+   inbox.epoch = ack->epoch;
 
    size_t num_subpartitions = 16;
    if ( auto meta = shared.get( meta_num_subpartitions_key() ); meta ) {

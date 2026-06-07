@@ -12,15 +12,17 @@
 #include "task.hh"
 #include "wire_format.hh"
 
+#include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
 #include <optional>
-#include <sstream>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -33,6 +35,81 @@ constexpr size_t default_subpartitions = 16;
       if ( const double v = std::strtod( s, nullptr ); v > 0 ) return v;
    }
    return 30.0;
+}
+
+[[nodiscard]] int coordinator_leader_ttl_seconds()
+{
+   if ( const char* s = std::getenv( "CBDP_COORD_LEADER_TTL_S" ); s && *s ) {
+      if ( const long v = std::strtol( s, nullptr, 10 ); v > 0 ) return static_cast<int>( v );
+   }
+   return 9;
+}
+
+[[nodiscard]] std::string coordinator_id( const std::string_view listen_port )
+{
+   if ( const char* s = std::getenv( "CBDP_COORD_ID" ); s && *s ) return s;
+   return "coord-" + std::to_string( getpid() ) + '-' + std::string( listen_port );
+}
+
+[[nodiscard]] std::optional<std::string> read_run_phase( SharedState& shared )
+{
+   auto phase = shared.get( meta_phase_key() );
+   if ( phase ) return *phase;
+   return std::nullopt;
+}
+
+[[nodiscard]] bool initialize_run_if_needed( SharedState& shared, const std::vector<std::string>& urls, size_t num_subpartitions,
+                                             bool hybrid_mode )
+{
+   auto phase = read_run_phase( shared );
+   if ( phase && *phase != "done" ) return true;
+   if ( auto r = shared.reset(); !r ) {
+      std::cerr << "shared-state reset(" << r.error().kind_str() << "): " << r.error().message << std::endl;
+      return false;
+   }
+   if ( hybrid_mode ) {
+      if ( auto r = bootstrap_hybrid_jobs( shared, urls, num_subpartitions ); !r ) {
+         std::cerr << "hybrid bootstrap(" << r.error().kind_str() << "): " << r.error().message << std::endl;
+         return false;
+      }
+   }
+   return true;
+}
+
+[[nodiscard]] bool try_become_leader( SharedState& shared, std::string_view id, uint64_t& epoch )
+{
+   const int64_t now = scheduler_now_ms();
+   const int64_t lease_until = now + static_cast<int64_t>( coordinator_leader_ttl_seconds() ) * 1000;
+   const uint64_t candidate_epoch = static_cast<uint64_t>( now );
+
+   auto leader = shared.get_with_etag( coord_leader_key() );
+   if ( !leader ) {
+      if ( leader.error().kind != Error::Kind::Io ) return false;
+      const auto value = format_coord_leader_value( id, candidate_epoch, lease_until );
+      if ( auto r = shared.put_if_absent( coord_leader_key(), value ); !r ) return false;
+      epoch = candidate_epoch;
+      return true;
+   }
+
+   const auto parsed = parse_coord_leader_record( leader->data );
+   if ( parsed && !coord_leader_lease_expired( leader->data, now ) && parsed->leader_id != id ) return false;
+
+   const auto value = format_coord_leader_value( id, candidate_epoch, lease_until );
+   if ( auto r = shared.put_if_match( coord_leader_key(), value, leader->etag ); !r ) return false;
+   epoch = candidate_epoch;
+   return true;
+}
+
+[[nodiscard]] bool renew_leader_lease( SharedState& shared, std::string_view id, uint64_t epoch )
+{
+   auto leader = shared.get_with_etag( coord_leader_key() );
+   if ( !leader ) return false;
+   auto parsed = parse_coord_leader_record( leader->data );
+   if ( !parsed ) return false;
+   if ( parsed->leader_id != id || parsed->epoch != epoch ) return false;
+   const int64_t lease_until = scheduler_now_ms() + static_cast<int64_t>( coordinator_leader_ttl_seconds() ) * 1000;
+   const auto value = format_coord_leader_value( id, epoch, lease_until );
+   return static_cast<bool>( shared.put_if_match( coord_leader_key(), value, leader->etag ) );
 }
 
 void sanitize_line( std::string& line )
@@ -66,14 +143,18 @@ class Coordinator
 {
 public:
    Coordinator( EventLoop& loop, size_t worker_cat, SharedState& shared, const std::vector<std::string>& urls,
-                size_t num_subpartitions )
+                size_t num_subpartitions, std::string initial_phase, uint64_t epoch )
       : loop_( loop ), worker_cat_( worker_cat ), shared_( shared ), jobs_( urls, num_subpartitions ),
         urls_( urls ), num_subpartitions_( num_subpartitions ), hybrid_mode_( scheduler_mode_hybrid() ),
-        job_timeout_( job_timeout_seconds() )
-   {}
+        run_phase_( std::move( initial_phase ) ), epoch_( epoch ), job_timeout_( job_timeout_seconds() )
+   {
+      if ( run_phase_ == "merge" ) jobs_.open_merge_phase();
+      if ( run_phase_ == "done" ) done_override_ = true;
+   }
 
    [[nodiscard]] bool done() const
    {
+      if ( done_override_ ) return true;
       if ( hybrid_mode_ && run_phase_ != "done" ) return false;
       return jobs_.done();
    }
@@ -82,7 +163,12 @@ public:
    void reclaim_stale_jobs()
    {
       const auto now = std::chrono::steady_clock::now();
-      if ( hybrid_mode_ ) reclaim_expired_claims( shared_, urls_, num_subpartitions_ );
+      if ( hybrid_mode_ ) {
+         reclaim_expired_claims( shared_, urls_, num_subpartitions_ );
+         // Recover from lost DONE control frames by deriving progress from durable
+         // done markers in shared state.
+         reconcile_done_from_shared_state();
+      }
 
       std::vector<int> stale;
       for ( const auto& [fd, sent_at] : dispatched_at_ ) {
@@ -117,6 +203,17 @@ public:
    }
 
 private:
+   void reconcile_done_from_shared_state()
+   {
+      if ( !hybrid_mode_ || run_phase_ != "aggregate" ) return;
+      auto done_keys = shared_.list( done_aggregate_prefix() );
+      if ( !done_keys ) return;
+      for ( const auto& key : *done_keys ) {
+         if ( auto pid = parse_scheduler_key_id( key ) ) aggregate_done_.insert( *pid );
+      }
+      maybe_open_merge_phase();
+   }
+
    [[nodiscard]] std::vector<PeerEndpoint> peer_snapshot( int self_id ) const
    {
       std::vector<PeerEndpoint> peers;
@@ -129,7 +226,7 @@ private:
 
    void push_phase_to_all( std::string_view phase )
    {
-      const auto payload = encode_phase_push( phase );
+      const auto payload = encode_phase_push( epoch_, phase );
       for ( auto& [fd, ws] : workers_ ) {
          if ( !ws.ready ) continue;
          (void)write_length_prefixed( ws.sock, std::string_view { payload } );
@@ -159,12 +256,13 @@ private:
    bool handle_hybrid_control( int fd, std::string_view frame )
    {
       if ( frame.starts_with( "HEARTBEAT\t" ) ) {
-         workers_.at( fd ).last_heartbeat = std::chrono::steady_clock::now();
+         auto hb = parse_heartbeat( frame );
+         if ( hb && hb->epoch == epoch_ ) workers_.at( fd ).last_heartbeat = std::chrono::steady_clock::now();
          return true;
       }
       if ( frame.starts_with( "DONE\t" ) ) {
-         if ( auto pid = parse_done_aggregate( frame ); pid ) {
-            aggregate_done_.insert( *pid );
+         if ( auto done = parse_done_aggregate( frame ); done && done->epoch == epoch_ ) {
+            aggregate_done_.insert( done->partition_id );
             maybe_open_merge_phase();
          }
          return true;
@@ -202,7 +300,7 @@ private:
          phase_start_ = now;
       }
 
-      const auto ack = encode_hello_ack( ws.worker_id, run_phase_, peer_snapshot( ws.worker_id ) );
+      const auto ack = encode_hello_ack( ws.worker_id, epoch_, run_phase_, peer_snapshot( ws.worker_id ) );
       if ( auto r = write_length_prefixed( ws.sock, std::string_view { ack } ); !r ) {
          ws.rule.cancel();
          return true;
@@ -317,6 +415,8 @@ private:
    size_t num_subpartitions_;
    bool hybrid_mode_;
    std::string run_phase_ { "aggregate" };
+   uint64_t epoch_ = 0;
+   bool done_override_ = false;
    std::unordered_set<size_t> aggregate_done_;
    std::unordered_map<int, PeerEndpoint> registry_;
    int next_worker_id_ = 1;
@@ -363,17 +463,16 @@ int main( int argc, char* argv[] )
    }
 
    auto shared = make_shared_state();
-   if ( auto r = shared->reset(); !r ) {
-      std::cerr << "shared-state reset(" << r.error().kind_str() << "): " << r.error().message << std::endl;
-      return 1;
+   const bool hybrid_mode = scheduler_mode_hybrid();
+   const auto id = coordinator_id( argv[2] );
+   uint64_t epoch = 0;
+   while ( !try_become_leader( *shared, id, epoch ) ) {
+      std::this_thread::sleep_for( std::chrono::seconds( 1 ) );
    }
+   if ( !initialize_run_if_needed( *shared, files_todo, num_subpartitions, hybrid_mode ) ) return 1;
 
-   if ( scheduler_mode_hybrid() ) {
-      if ( auto r = bootstrap_hybrid_jobs( *shared, files_todo, num_subpartitions ); !r ) {
-         std::cerr << "hybrid bootstrap(" << r.error().kind_str() << "): " << r.error().message << std::endl;
-         return 1;
-      }
-   }
+   std::string initial_phase = "aggregate";
+   if ( auto phase = read_run_phase( *shared ) ) initial_phase = *phase;
 
    auto listener_r = tcp_listen( Address( "0.0.0.0", argv[2] ) );
    if ( !listener_r ) {
@@ -384,18 +483,29 @@ int main( int argc, char* argv[] )
 
    EventLoop loop;
    const size_t worker_cat = loop.add_category( "worker" );
-   Coordinator coord( loop, worker_cat, *shared, files_todo, num_subpartitions );
+   Coordinator coord( loop, worker_cat, *shared, files_todo, num_subpartitions, initial_phase, epoch );
    loop.add_rule( "listener", listener, Direction::In, [&] { coord.on_listener_readable( listener ); } );
 
    static constexpr int idle_timeout_ms = 120000;
    static constexpr int watchdog_tick_ms = 5000;
+   const int leader_renew_ms = std::max( 1000, coordinator_leader_ttl_seconds() * 1000 / 3 );
+   auto last_leader_renew = std::chrono::steady_clock::now();
    while ( !coord.done() ) {
-      const int timeout = coord.has_workers() ? watchdog_tick_ms : idle_timeout_ms;
+      const int base_timeout = coord.has_workers() ? watchdog_tick_ms : idle_timeout_ms;
+      const int timeout = std::min( base_timeout, leader_renew_ms );
       const auto result = loop.wait_next_event( timeout );
       if ( result == EventLoop::Result::Exit ) break;
       if ( result == EventLoop::Result::Timeout && !coord.has_workers() ) {
          std::cerr << "idle timeout: no workers connected, exiting" << std::endl;
          return 1;
+      }
+      const auto now = std::chrono::steady_clock::now();
+      if ( now - last_leader_renew >= std::chrono::milliseconds( leader_renew_ms ) ) {
+         if ( !renew_leader_lease( *shared, id, epoch ) ) {
+            std::cerr << "lost leader lease; exiting for failover" << std::endl;
+            return 1;
+         }
+         last_leader_renew = now;
       }
       coord.reclaim_stale_jobs();
    }

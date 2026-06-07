@@ -100,16 +100,10 @@ Result<size_t> DistributedScheduler::claim_pending_batch( size_t max )
    size_t claimed = 0;
    for ( const auto& pending_key : *keys ) {
       if ( claimed >= max ) break;
-      const auto dot = pending_key.rfind( '.' );
-      if ( dot == std::string::npos ) continue;
-      size_t pid = 0;
-      try {
-         pid = static_cast<size_t>( std::stoull( pending_key.substr( dot + 1 ) ) );
-      } catch ( ... ) {
-         continue;
-      }
-      if ( shared_.get( done_aggregate_key( pid ) ) ) continue;
-      auto task = try_claim_key( pending_key, claim_aggregate_key( pid ) );
+      const auto pid = parse_scheduler_key_id( pending_key );
+      if ( !pid ) continue;
+      if ( shared_.get( done_aggregate_key( *pid ) ) ) continue;
+      auto task = try_claim_key( pending_key, claim_aggregate_key( *pid ) );
       if ( !task ) return Err( std::move( task ).error() );
       if ( *task ) {
          push_local( std::move( **task ) );

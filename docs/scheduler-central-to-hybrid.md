@@ -114,8 +114,45 @@ Not dispatch. It:
   (`peer_snapshot`), so workers know whom to steal from;
 - receives one `DONE` per completed Partition and a periodic heartbeat — control
   messages, off the data path;
+- periodically reconciles progress from durable `jobs.done.A.*` markers in shared
+  state, so a lost `DONE` frame cannot stall the barrier;
 - detects the **barrier** (all Partitions done ⇒ open Merge) and reclaims expired
   claims / dead workers.
+
+### 2f. Coordinator leader lease (minimal HA)
+
+To survive a coordinator crash without restarting the whole run from scratch, the
+coordinator elects a leader through shared state:
+
+```
+coord.leader = leader_id \t epoch \t lease_until_ms
+```
+
+- On startup each coordinator candidate loops on `put_if_absent` / `put_if_match`
+  until it holds the lease (`CBDP_COORD_LEADER_TTL_S`, default 9 s).
+- The leader renews the lease every `ttl/3`. If renewal fails it exits so another
+  candidate can take over.
+- A new leader bumps **epoch**; control messages (`HELLO_ACK`, `PHASE`, `DONE`,
+  `HEARTBEAT`) carry epoch so workers ignore stale leaders (fencing).
+- If `meta.phase` is already `aggregate` or `merge`, startup skips `reset()` and
+  resumes from shared state instead of wiping progress.
+
+Workers retry the same coordinator address for up to 120 s after a disconnect, so
+failover assumes the replacement listens on the **same service port** (or a VIP in
+front of it). A standby on another port can still compete for the lease but workers
+will not find it unless traffic is redirected.
+
+**Local smoke test:**
+
+```bash
+cmake -S . -B build && cmake --build build -j
+chmod +x runFailoverTest.sh
+./runFailoverTest.sh data/test.csv
+```
+
+The script kills the primary mid-run, waits for the lease to expire, starts a
+replacement on the same port, and checks that the top-25 output still matches the
+reference.
 
 ---
 
@@ -219,6 +256,8 @@ split as Aggregate ~18 s / Merge ~15 s, with correct Top-25 output.
 | P2P steal RPC + listener thread | `worker_p2p.cc` |
 | Worker phase loops (aggregate ↔ merge handoff) | `worker_session.cc` |
 | Bootstrap pending queue, reclaim expired claims | `hybrid_coordinator.cc` |
+| Leader lease, epoch fencing, barrier/resume | `coordinator.cpp`, `scheduler_keys.hh` |
 | Barrier detection, peer roster, Merge dispatch | `coordinator.cpp` |
+| Coordinator failover smoke test | `runFailoverTest.sh` |
 | Atomic CAS primitives (`If-None-Match` / `If-Match`) | `AzureBlobClient.cpp`, `shared_state.cc` |
 | Live CAS smoke test | `tools/azure_cas_smoke.cpp` |
