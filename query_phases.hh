@@ -2,7 +2,7 @@
 
 #include "result.hh"
 #include "shared_state.hh"
-#include "task.hh"
+#include "protocol/task.hh"
 
 #include <cstdint>
 

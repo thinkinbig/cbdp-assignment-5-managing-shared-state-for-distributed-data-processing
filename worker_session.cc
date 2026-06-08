@@ -5,9 +5,9 @@
 #include "result.hh"
 #include "scheduler_env.hh"
 #include "scheduler_keys.hh"
-#include "scheduler_protocol.hh"
-#include "task.hh"
-#include "wire_format.hh"
+#include "protocol/framed_session.hh"
+#include "protocol/scheduler_messages.hh"
+#include "scheduler_env.hh"
 #include "worker_p2p.hh"
 
 #include <chrono>
@@ -28,7 +28,14 @@ struct CoordInbox
    uint64_t epoch = 0;
 };
 
-void central_assignment_loop( TCPSocket& sock, CurlEasyPtr& curl, SharedState& shared, LengthPrefixDecoder& inbound,
+void apply_phase_push( CoordInbox& inbox, const PhasePush& phase )
+{
+   const std::lock_guard lock( inbox.mu );
+   inbox.phase = phase.phase;
+   inbox.epoch = phase.epoch;
+}
+
+void central_assignment_loop( TCPSocket& sock, CurlEasyPtr& curl, SharedState& shared, FramedSession& session,
                               CoordInbox* inbox )
 {
    const bool stats_on = [] { const char* s = std::getenv( "CBDP_STATS" ); return s && *s; }();
@@ -46,68 +53,56 @@ void central_assignment_loop( TCPSocket& sock, CurlEasyPtr& curl, SharedState& s
    };
 
    while ( true ) {
-      std::optional<std::string> assignment;
+      std::optional<Task> assignment;
       while ( !assignment ) {
-         auto popped = inbound.pop_ready_message();
-         if ( !popped ) {
-            std::cerr << "frame decode(" << popped.error().kind_str() << "): " << popped.error().message << std::endl;
+         auto frame = session.read_next_frame( sock );
+         if ( !frame ) {
+            std::cerr << "frame decode(" << frame.error().kind_str() << "): " << frame.error().message << std::endl;
             return;
          }
-         if ( !*popped ) {
-            std::string chunk;
-            if ( auto r = sock.read( chunk ); !r ) {
-               std::cerr << "recv(" << r.error().kind_str() << "): " << r.error().message << std::endl;
-               return;
-            }
-            if ( chunk.empty() ) {
-               report_dispatch();
-               return;
-            }
-            inbound.append( chunk );
-            continue;
+         if ( !*frame ) {
+            report_dispatch();
+            return;
          }
-         const std::string& frame = **popped;
-         if ( is_control_message( frame ) ) {
-            if ( inbox ) {
-               if ( auto phase = parse_phase_push( frame ); phase ) {
-                  const std::lock_guard lock( inbox->mu );
-                  inbox->phase = phase->phase;
-                  inbox->epoch = phase->epoch;
-               }
-            }
-            continue;
-         }
-         assignment = std::move( **popped );
-      }
 
-      auto task = decode_task( *assignment );
-      if ( !task ) {
-         std::cerr << "task decode(" << task.error().kind_str() << "): " << task.error().message << std::endl;
+         auto message = parse_wire_message( **frame );
+         if ( !message ) {
+            std::cerr << "wire message(" << message.error().kind_str() << "): " << message.error().message << std::endl;
+            return;
+         }
+         if ( const auto* phase = std::get_if<PhasePush>( &*message ) ) {
+            if ( inbox ) apply_phase_push( *inbox, *phase );
+            continue;
+         }
+         if ( const auto* task = std::get_if<Task>( &*message ) ) {
+            assignment = *task;
+            continue;
+         }
+         std::cerr << "wire message: unexpected coordinator frame" << std::endl;
          return;
       }
 
-      if ( phase_type && *phase_type != task->type ) {
+      if ( phase_type && *phase_type != assignment->type ) {
          report_dispatch();
          idle_total_s = 0.0;
          jobs_done = 0;
          last_reply_sent.reset();
       }
-      phase_type = task->type;
+      phase_type = assignment->type;
 
       if ( last_reply_sent ) {
          const std::chrono::duration<double> gap = std::chrono::steady_clock::now() - *last_reply_sent;
          idle_total_s += gap.count();
       }
 
-      auto status = ( task->type == TaskType::Aggregate ) ? run_aggregate( curl, shared, *task )
-                                                          : run_merge( shared, *task );
+      auto status = ( assignment->type == TaskType::Aggregate ) ? run_aggregate( curl, shared, *assignment )
+                                                                : run_merge( shared, *assignment );
       if ( !status ) {
          std::cerr << "task(" << status.error().kind_str() << "): " << status.error().message << std::endl;
          return;
       }
 
-      const std::string reply = std::to_string( *status );
-      if ( auto r = write_length_prefixed( sock, std::string_view { reply } ); !r ) {
+      if ( auto r = session.write_frame( sock, std::string_view { encode_job_result( *status ) } ); !r ) {
          std::cerr << "send(" << r.error().kind_str() << "): " << r.error().message << std::endl;
          return;
       }
@@ -116,8 +111,8 @@ void central_assignment_loop( TCPSocket& sock, CurlEasyPtr& curl, SharedState& s
    }
 }
 
-void hybrid_aggregate_loop( TCPSocket& sock, CurlEasyPtr& curl, SharedState& shared, DistributedScheduler& scheduler,
-                            WorkerP2P& p2p, CoordInbox& inbox )
+void hybrid_aggregate_loop( TCPSocket& sock, FramedSession& session, CurlEasyPtr& curl, SharedState& shared,
+                            DistributedScheduler& scheduler, WorkerP2P& p2p, CoordInbox& inbox )
 {
    const int worker_id = scheduler.worker_id();
    const auto renew_interval = std::chrono::milliseconds( lease_ttl_seconds() * 1000 / 3 );
@@ -139,7 +134,7 @@ void hybrid_aggregate_loop( TCPSocket& sock, CurlEasyPtr& curl, SharedState& sha
             const std::lock_guard lock( inbox.mu );
             epoch = inbox.epoch;
          }
-         (void)write_length_prefixed( sock, std::string_view { encode_heartbeat( worker_id, epoch ) } );
+         (void)session.write_frame( sock, std::string_view { encode_heartbeat( worker_id, epoch ) } );
          last_heartbeat = now;
       }
       if ( now - last_renew >= renew_interval ) {
@@ -173,7 +168,7 @@ void hybrid_aggregate_loop( TCPSocket& sock, CurlEasyPtr& curl, SharedState& sha
          const std::lock_guard lock( inbox.mu );
          epoch = inbox.epoch;
       }
-      if ( auto r = write_length_prefixed( sock, std::string_view { encode_done_aggregate( epoch, current->partition_id ) } );
+      if ( auto r = session.write_frame( sock, std::string_view { encode_done_aggregate( epoch, current->partition_id ) } );
            !r ) {
          std::cerr << "done notify(" << r.error().kind_str() << "): " << r.error().message << std::endl;
          p2p.stop_listener();
@@ -205,35 +200,28 @@ void run_worker_session( TCPSocket& sock, CurlEasyPtr& curl, SharedState& shared
       }
    }
 
-   if ( auto r = write_length_prefixed( sock, std::string_view { encode_hello( mode, p2p_host, p2p_port ) } ); !r ) {
+   FramedSession session;
+   if ( auto r = session.write_frame( sock, std::string_view { encode_hello( Hello { .mode = mode, .p2p_host = p2p_host, .p2p_port = p2p_port } ) } ); !r ) {
       std::cerr << "hello send(" << r.error().kind_str() << "): " << r.error().message << std::endl;
       return;
    }
 
-   LengthPrefixDecoder inbound;
    std::optional<HelloAck> ack;
    while ( !ack ) {
-      std::string chunk;
-      if ( auto r = sock.read( chunk ); !r ) {
-         std::cerr << "recv(" << r.error().kind_str() << "): " << r.error().message << std::endl;
+      auto frame = session.read_next_frame( sock );
+      if ( !frame ) {
+         std::cerr << "recv(" << frame.error().kind_str() << "): " << frame.error().message << std::endl;
          return;
       }
-      if ( chunk.empty() ) return;
-      inbound.append( chunk );
-      auto popped = inbound.pop_ready_message();
-      if ( !popped ) {
-         std::cerr << "frame decode(" << popped.error().kind_str() << "): " << popped.error().message << std::endl;
+      if ( !*frame ) return;
+
+      auto message = parse_wire_message( **frame );
+      if ( !message ) {
+         std::cerr << "hello ack(" << message.error().kind_str() << "): " << message.error().message << std::endl;
          return;
       }
-      if ( !*popped ) continue;
-      const std::string& hello_frame = **popped;
-      if ( hello_frame.starts_with( "HELLO_ACK" ) ) {
-         auto parsed = parse_hello_ack( hello_frame );
-         if ( !parsed ) {
-            std::cerr << "hello ack(" << parsed.error().kind_str() << "): " << parsed.error().message << std::endl;
-            return;
-         }
-         ack = std::move( *parsed );
+      if ( const auto* parsed = std::get_if<HelloAck>( &*message ) ) {
+         ack = *parsed;
          break;
       }
    }
@@ -255,9 +243,9 @@ void run_worker_session( TCPSocket& sock, CurlEasyPtr& curl, SharedState& shared
       scheduler.set_peers( ack->peers );
       scheduler.set_p2p( &p2p );
       p2p.set_scheduler( &scheduler );
-      hybrid_aggregate_loop( sock, curl, shared, scheduler, p2p, inbox );
+      hybrid_aggregate_loop( sock, session, curl, shared, scheduler, p2p, inbox );
       if ( inbox.phase != "merge" ) return;
    }
 
-   central_assignment_loop( sock, curl, shared, inbound, hybrid ? &inbox : nullptr );
+   central_assignment_loop( sock, curl, shared, session, hybrid ? &inbox : nullptr );
 }

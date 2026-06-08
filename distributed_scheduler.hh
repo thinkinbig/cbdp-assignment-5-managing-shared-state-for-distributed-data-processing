@@ -1,9 +1,9 @@
 #pragma once
 
+#include "protocol/scheduler_messages.hh"
+#include "protocol/task.hh"
 #include "result.hh"
-#include "scheduler_protocol.hh"
 #include "shared_state.hh"
-#include "task.hh"
 
 #include <chrono>
 #include <cstdint>

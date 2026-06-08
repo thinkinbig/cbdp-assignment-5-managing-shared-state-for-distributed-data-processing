@@ -1,8 +1,7 @@
 #include "hybrid_coordinator.hh"
 
+#include "protocol/task.hh"
 #include "scheduler_keys.hh"
-#include "scheduler_protocol.hh"
-#include "task.hh"
 
 Result<> bootstrap_hybrid_jobs( SharedState& shared, const std::vector<std::string>& urls, size_t num_subpartitions )
 {

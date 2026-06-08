@@ -1,11 +1,9 @@
 #pragma once
 
-#include "address.hh"
+#include "protocol/scheduler_messages.hh"
+#include "protocol/task.hh"
 #include "result.hh"
-#include "scheduler_protocol.hh"
 #include "socket.hh"
-#include "task.hh"
-#include "wire_format.hh"
 
 #include <atomic>
 #include <optional>

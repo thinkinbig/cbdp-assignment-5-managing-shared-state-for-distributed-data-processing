@@ -1,26 +1,19 @@
 #include "worker_p2p.hh"
 
 #include "distributed_scheduler.hh"
+#include "protocol/framed_session.hh"
+#include "protocol/p2p_messages.hh"
 
 #include <iostream>
 #include <sys/socket.h>
 
 namespace {
-/// Read exactly one length-prefixed frame, looping until the decoder yields a
-/// complete message. A single read() can return a partial frame (the length
-/// prefix split from its payload across TCP segments); reading once and bailing
-/// would drop an in-flight steal whose claim has already been handed off.
 [[nodiscard]] std::optional<std::string> read_one_frame( TCPSocket& sock )
 {
-   LengthPrefixDecoder inbound;
-   while ( true ) {
-      std::string chunk;
-      if ( auto r = sock.read( chunk ); !r || chunk.empty() ) return std::nullopt;
-      inbound.append( chunk );
-      auto popped = inbound.pop_ready_message();
-      if ( !popped ) return std::nullopt;
-      if ( *popped ) return std::move( **popped );
-   }
+   FramedSession session;
+   auto frame = session.read_next_frame( sock );
+   if ( !frame || !*frame ) return std::nullopt;
+   return std::move( **frame );
 }
 } // namespace
 
@@ -60,11 +53,11 @@ void WorkerP2P::serve_loop()
       TCPSocket conn = *std::move( accepted );
       auto req = read_one_frame( conn );
       if ( !req ) continue;
-      if ( *req != "STEAL_REQ" ) continue;
+      if ( *req != steal_request_payload ) continue;
       DistributedScheduler* scheduler = scheduler_.load();
       auto stolen = scheduler ? scheduler->pop_stealable_tail() : std::nullopt;
       if ( !stolen ) {
-         (void)write_length_prefixed( conn, std::string_view { "STEAL_EMPTY" } );
+         (void)write_length_prefixed( conn, steal_empty_payload );
          continue;
       }
       // Shed the surplus back to the shared pending queue (loss-free) and drop
@@ -75,17 +68,11 @@ void WorkerP2P::serve_loop()
             // Shedding failed (shared-state error): we already popped the task, so
             // hand it back to our own deque to keep ownership and report nothing.
             scheduler->push_local( *stolen );
-            (void)write_length_prefixed( conn, std::string_view { "STEAL_EMPTY" } );
+            (void)write_length_prefixed( conn, steal_empty_payload );
             continue;
          }
       }
-      std::string payload = "STEAL_OK\t";
-      if ( stolen->type == TaskType::Aggregate ) {
-         payload += encode_aggregate( stolen->partition_id, stolen->num_subpartitions, stolen->url );
-      } else {
-         payload += encode_merge( stolen->subpartition );
-      }
-      (void)write_length_prefixed( conn, std::string_view { payload } );
+      (void)write_length_prefixed( conn, encode_steal_ok( *stolen ) );
    }
 }
 
@@ -96,17 +83,10 @@ std::optional<Task> WorkerP2P::try_steal( const PeerEndpoint& peer )
       auto sock_r = tcp_connect_with_retries( addr, 1 );
       if ( !sock_r ) return std::nullopt;
       TCPSocket sock = std::move( *sock_r );
-      if ( auto r = write_length_prefixed( sock, std::string_view { "STEAL_REQ" } ); !r ) return std::nullopt;
+      if ( auto r = write_length_prefixed( sock, steal_request_payload ); !r ) return std::nullopt;
       auto frame = read_one_frame( sock );
       if ( !frame ) return std::nullopt;
-      const std::string& msg = *frame;
-      constexpr std::string_view ok_prefix = "STEAL_OK\t";
-      if ( msg == "STEAL_EMPTY" ) return std::nullopt;
-      if ( !msg.starts_with( ok_prefix ) ) return std::nullopt;
-      const std::string_view task_line = std::string_view { msg }.substr( ok_prefix.size() );
-      auto task = decode_task( task_line );
-      if ( !task ) return std::nullopt;
-      return *task;
+      return parse_steal_response( *frame );
    } catch ( const std::exception& ) {
       return std::nullopt;
    }

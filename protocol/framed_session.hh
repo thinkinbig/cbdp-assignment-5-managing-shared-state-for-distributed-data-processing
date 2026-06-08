@@ -12,15 +12,9 @@
 #include <vector>
 
 /// Upper bound on a single frame's payload (assignment URL or result digits).
-/// Keeps decode bounded when fed hostile lengths.
 inline constexpr uint32_t max_frame_payload_bytes = 64u * 1024u * 1024u;
 
 /// Wire format: **big-endian uint32 length N**, followed by **N bytes** of payload.
-/// No separate message-type byte: coordinator→worker payloads are always assignments,
-/// worker→coordinator payloads are always decimal ASCII counts (same layered convention).
-///
-/// Returns `Result<void>`: `Protocol` for oversized payload (caller-side bug),
-/// `Io` if the underlying `fd.write` throws.
 [[nodiscard]] inline Result<> write_length_prefixed( FileDescriptor& fd, std::string_view payload )
 {
    if ( payload.size() > max_frame_payload_bytes ) {
@@ -47,10 +41,6 @@ class LengthPrefixDecoder {
 public:
    void append( std::string_view chunk ) { buf_.append( chunk.data(), chunk.size() ); }
 
-   /// `Result<optional<string>>`:
-   ///   * `value() == nullopt`: no complete frame buffered yet, keep reading.
-   ///   * `value() == string`:  one frame consumed from the buffer.
-   ///   * error: peer advertised an oversized frame (`Protocol`).
    [[nodiscard]] Result<std::optional<std::string>> pop_ready_message()
    {
       while ( buf_.size() >= 4 ) {
@@ -72,4 +62,37 @@ public:
    }
 
    [[nodiscard]] bool has_pending_bytes() const noexcept { return !buf_.empty(); }
+};
+
+/// Owns a length-prefix decoder and exposes read/write helpers for one TCP session.
+class FramedSession {
+   LengthPrefixDecoder decoder_;
+
+public:
+   void append( std::string_view chunk ) { decoder_.append( chunk ); }
+
+   [[nodiscard]] Result<std::optional<std::string>> pop_frame() { return decoder_.pop_ready_message(); }
+
+   [[nodiscard]] bool has_pending_bytes() const noexcept { return decoder_.has_pending_bytes(); }
+
+   [[nodiscard]] Result<> write_frame( FileDescriptor& fd, std::string_view payload )
+   {
+      return write_length_prefixed( fd, payload );
+   }
+
+   /// Read until one complete frame is buffered, or the peer closes the connection.
+   /// `nullopt` means clean EOF before a full frame arrived.
+   [[nodiscard]] Result<std::optional<std::string>> read_next_frame( FileDescriptor& fd )
+   {
+      while ( true ) {
+         auto popped = pop_frame();
+         if ( !popped ) return Err( std::move( popped ).error() );
+         if ( *popped ) return std::optional<std::string> { std::move( **popped ) };
+
+         std::string chunk;
+         if ( auto r = fd.read( chunk ); !r ) return Err( std::move( r ).error() );
+         if ( chunk.empty() ) return std::optional<std::string> {};
+         append( chunk );
+      }
+   }
 };

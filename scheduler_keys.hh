@@ -1,6 +1,6 @@
 #pragma once
 
-#include "scheduler_protocol.hh"
+#include "scheduler_env.hh"
 
 #include <cstdint>
 #include <optional>

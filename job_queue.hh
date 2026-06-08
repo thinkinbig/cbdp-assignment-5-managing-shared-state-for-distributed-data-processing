@@ -1,6 +1,6 @@
 #pragma once
 
-#include "task.hh"
+#include "protocol/task.hh"
 
 #include <deque>
 #include <optional>

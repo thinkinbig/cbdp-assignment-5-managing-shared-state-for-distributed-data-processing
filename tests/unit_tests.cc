@@ -7,16 +7,20 @@
 #include "job_queue.hh"
 #include "line_stream.hh"
 #include "query_phases.hh"
+#include "protocol/framed_session.hh"
+#include "protocol/scheduler_messages.hh"
+#include "protocol/task.hh"
 #include "scheduler_keys.hh"
-#include "scheduler_protocol.hh"
 #include "shared_state.hh"
 #include "state_keys.hh"
-#include "task.hh"
+
+#include <arpa/inet.h>
 
 #include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <string>
+#include <variant>
 #include <unordered_map>
 #include <vector>
 
@@ -214,11 +218,19 @@ void test_shared_state_conditional_ops()
 
 void test_scheduler_protocol_parse()
 {
-   const auto ack_line = encode_hello_ack( 3, 42, "aggregate", { { "h1", "111" }, { "h2", "222" } } );
+   const auto hello_line = encode_hello( Hello { .mode = "hybrid", .p2p_host = "10.0.0.1", .p2p_port = "5555" } );
+   auto hello = parse_hello( hello_line );
+   CHECK( static_cast<bool>( hello ) );
+   CHECK( hello->mode == "hybrid" );
+   CHECK( hello->protocol_version == scheduler_protocol_version );
+   CHECK( hello->p2p_host == "10.0.0.1" );
+   CHECK( hello->p2p_port == "5555" );
+
+   const auto ack_line = encode_hello_ack( HelloAck { 3, 42, "aggregate", { { "h1", "111" }, { "h2", "222" } } } );
    auto ack = parse_hello_ack( ack_line );
    CHECK( static_cast<bool>( ack ) );
    CHECK( ack->worker_id == 3 );
-    CHECK( ack->epoch == 42 );
+   CHECK( ack->epoch == 42 );
    CHECK( ack->phase == "aggregate" );
    CHECK( ack->peers.size() == 2 );
 
@@ -236,6 +248,48 @@ void test_scheduler_protocol_parse()
    CHECK( static_cast<bool>( hb ) );
    CHECK( hb->worker_id == 5 );
    CHECK( hb->epoch == 11 );
+}
+
+void test_parse_wire_message_dispatch()
+{
+   auto hello = parse_wire_message( encode_hello( Hello { .mode = "central", .p2p_host = "127.0.0.1", .p2p_port = "0" } ) );
+   CHECK( static_cast<bool>( hello ) );
+   CHECK( std::holds_alternative<Hello>( *hello ) );
+
+   auto assignment = parse_wire_message( encode_aggregate( 1, 16, "file://x.csv" ) );
+   CHECK( static_cast<bool>( assignment ) );
+   CHECK( std::holds_alternative<Task>( *assignment ) );
+   CHECK( std::get<Task>( *assignment ).partition_id == 1 );
+
+   auto result = parse_wire_message( "12345" );
+   CHECK( static_cast<bool>( result ) );
+   CHECK( std::holds_alternative<JobResult>( *result ) );
+   CHECK( std::get<JobResult>( *result ).count == 12345 );
+
+   CHECK( classify_wire_message( "PHASE\t1\tmerge" ) == WireMessageKind::PhasePush );
+   CHECK( is_coordinator_to_worker_control( "PHASE\t1\tmerge" ) );
+   CHECK( !is_coordinator_to_worker_control( "DONE\tA\t1\t2" ) );
+}
+
+void test_framed_session_decode()
+{
+   FramedSession session;
+   const std::string payload = "PHASE\t2\tmerge";
+   const uint32_t netlen = htonl( static_cast<uint32_t>( payload.size() ) );
+   std::string chunk( 4, '\0' );
+   std::memcpy( chunk.data(), &netlen, sizeof( netlen ) );
+   chunk += payload.substr( 0, 2 );
+
+   session.append( chunk );
+   auto partial = session.pop_frame();
+   CHECK( static_cast<bool>( partial ) );
+   CHECK( !*partial );
+
+   session.append( payload.substr( 2 ) );
+   auto ready = session.pop_frame();
+   CHECK( static_cast<bool>( ready ) );
+   CHECK( static_cast<bool>( *ready ) );
+   CHECK( **ready == payload );
 }
 
 void test_scheduler_keys_format()
@@ -296,6 +350,8 @@ int main()
    test_shared_state_round_trip();
    test_shared_state_conditional_ops();
    test_scheduler_protocol_parse();
+   test_parse_wire_message_dispatch();
+   test_framed_session_decode();
    test_scheduler_keys_format();
    test_run_merge();
 

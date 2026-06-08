@@ -5,12 +5,12 @@
 #include "job_queue.hh"
 #include "query_phases.hh"
 #include "result.hh"
+#include "scheduler_env.hh"
 #include "scheduler_keys.hh"
-#include "scheduler_protocol.hh"
+#include "protocol/framed_session.hh"
+#include "protocol/scheduler_messages.hh"
 #include "shared_state.hh"
 #include "socket.hh"
-#include "task.hh"
-#include "wire_format.hh"
 
 #include <algorithm>
 #include <cctype>
@@ -80,11 +80,11 @@ constexpr size_t default_subpartitions = 16;
 {
    const int64_t now = scheduler_now_ms();
    const int64_t lease_until = now + static_cast<int64_t>( coordinator_leader_ttl_seconds() ) * 1000;
-   const uint64_t candidate_epoch = static_cast<uint64_t>( now );
 
    auto leader = shared.get_with_etag( coord_leader_key() );
    if ( !leader ) {
       if ( leader.error().kind != Error::Kind::Io ) return false;
+      const uint64_t candidate_epoch = 1;
       const auto value = format_coord_leader_value( id, candidate_epoch, lease_until );
       if ( auto r = shared.put_if_absent( coord_leader_key(), value ); !r ) return false;
       epoch = candidate_epoch;
@@ -94,6 +94,7 @@ constexpr size_t default_subpartitions = 16;
    const auto parsed = parse_coord_leader_record( leader->data );
    if ( parsed && !coord_leader_lease_expired( leader->data, now ) && parsed->leader_id != id ) return false;
 
+   const uint64_t candidate_epoch = parsed ? parsed->epoch + 1 : 1;
    const auto value = format_coord_leader_value( id, candidate_epoch, lease_until );
    if ( auto r = shared.put_if_match( coord_leader_key(), value, leader->etag ); !r ) return false;
    epoch = candidate_epoch;
@@ -119,19 +120,11 @@ void sanitize_line( std::string& line )
    while ( !line.empty() && std::isspace( static_cast<unsigned char>( line.back() ) ) ) line.pop_back();
 }
 
-[[nodiscard]] std::string encode_task( const Task& task )
-{
-   if ( task.type == TaskType::Aggregate ) {
-      return encode_aggregate( task.partition_id, task.num_subpartitions, task.url );
-   }
-   return encode_merge( task.subpartition );
-}
-
 struct WorkerState
 {
    TCPSocket sock;
    EventLoop::RuleHandle rule;
-   LengthPrefixDecoder inbound {};
+   FramedSession inbound {};
    bool ready = false;
    bool hybrid = false;
    int worker_id = 0;
@@ -253,15 +246,14 @@ private:
       std::cerr << "all partitions aggregated; starting merge phase (aggregate " << dt.count() << " s)" << std::endl;
    }
 
-   bool handle_hybrid_control( int fd, std::string_view frame )
+   bool handle_hybrid_control( int fd, const SchedulerWireMessage& message )
    {
-      if ( frame.starts_with( "HEARTBEAT\t" ) ) {
-         auto hb = parse_heartbeat( frame );
-         if ( hb && hb->epoch == epoch_ ) workers_.at( fd ).last_heartbeat = std::chrono::steady_clock::now();
+      if ( const auto* hb = std::get_if<Heartbeat>( &message ) ) {
+         if ( hb->epoch == epoch_ ) workers_.at( fd ).last_heartbeat = std::chrono::steady_clock::now();
          return true;
       }
-      if ( frame.starts_with( "DONE\t" ) ) {
-         if ( auto done = parse_done_aggregate( frame ); done && done->epoch == epoch_ ) {
+      if ( const auto* done = std::get_if<DoneAggregate>( &message ) ) {
+         if ( done->epoch == epoch_ ) {
             aggregate_done_.insert( done->partition_id );
             maybe_open_merge_phase();
          }
@@ -270,20 +262,13 @@ private:
       return false;
    }
 
-   bool handle_hello( int fd, std::string_view frame )
+   bool handle_hello( int fd, const Hello& hello )
    {
       auto& ws = workers_.at( fd );
-      std::string_view rest = frame;
-      if ( sched_detail::next_field( rest ) != "W" ) return false;
-
-      std::string mode = "central";
-      if ( !rest.empty() ) mode = std::string( sched_detail::next_field( rest ) );
-
-      ws.hybrid = ( mode == "hybrid" ) && hybrid_mode_;
-      if ( ws.hybrid && !rest.empty() ) {
-         (void)sched_detail::next_field( rest ); // version
-         ws.p2p.host = std::string( sched_detail::next_field( rest ) );
-         ws.p2p.port = std::string( rest );
+      ws.hybrid = ( hello.mode == "hybrid" ) && hybrid_mode_;
+      if ( ws.hybrid ) {
+         ws.p2p.host = hello.p2p_host;
+         ws.p2p.port = hello.p2p_port;
       }
 
       ws.ready = true;
@@ -300,7 +285,7 @@ private:
          phase_start_ = now;
       }
 
-      const auto ack = encode_hello_ack( ws.worker_id, epoch_, run_phase_, peer_snapshot( ws.worker_id ) );
+      const auto ack = encode_hello_ack( HelloAck { ws.worker_id, epoch_, run_phase_, peer_snapshot( ws.worker_id ) } );
       if ( auto r = write_length_prefixed( ws.sock, std::string_view { ack } ); !r ) {
          ws.rule.cancel();
          return true;
@@ -328,7 +313,7 @@ private:
    }
    idle_.erase( fd );
    auto& ws = workers_.at( fd );
-   const std::string payload = encode_task( *job );
+   const std::string payload = encode_assignment( *job );
    if ( auto r = write_length_prefixed( ws.sock, std::string_view { payload } ); !r ) {
          jobs_.reclaim( fd );
          dispatched_at_.erase( fd );
@@ -358,22 +343,33 @@ private:
 
       ws.inbound.append( chunk );
       while ( true ) {
-         auto popped = ws.inbound.pop_ready_message();
+         auto popped = ws.inbound.pop_frame();
          if ( !popped ) {
             ws.rule.cancel();
             return;
          }
          if ( !*popped ) break;
 
-         const std::string& frame = **popped;
-
-         if ( !ws.ready ) {
-            if ( handle_hello( fd, frame ) ) continue;
+         auto message = parse_wire_message( **popped );
+         if ( !message ) {
             ws.rule.cancel();
             return;
          }
 
-         if ( ws.hybrid && handle_hybrid_control( fd, frame ) ) continue;
+         if ( !ws.ready ) {
+            if ( const auto* hello = std::get_if<Hello>( &*message ) ) {
+               if ( handle_hello( fd, *hello ) ) continue;
+            }
+            ws.rule.cancel();
+            return;
+         }
+
+         if ( ws.hybrid && handle_hybrid_control( fd, *message ) ) continue;
+
+         if ( !std::holds_alternative<JobResult>( *message ) ) {
+            ws.rule.cancel();
+            return;
+         }
 
          const auto phase_before = jobs_.phase();
          jobs_.complete( fd );
