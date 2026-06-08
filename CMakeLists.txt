@@ -28,13 +28,18 @@ set(AZURE_BACKEND_SOURCES
         AzureBlobClient.cpp
         azure_shared_state.cc)
 
+set(ETCD_BACKEND_SOURCES
+        etcd_client.cc
+        etcd_shared_state.cc)
+
 set(NETWORKED_COMMON_SOURCES
         CurlEasyPtr.cpp
         query_phases.cc
         query_aggregate.cc
         shared_state.cc
         shared_state_factory.cc
-        ${AZURE_BACKEND_SOURCES})
+        ${AZURE_BACKEND_SOURCES}
+        ${ETCD_BACKEND_SOURCES})
 
 add_executable(coordinator
         coordinator.cpp
