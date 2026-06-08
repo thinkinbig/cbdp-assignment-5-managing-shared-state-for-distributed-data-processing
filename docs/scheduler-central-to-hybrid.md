@@ -172,8 +172,7 @@ reference.
 ## 4. Correctness invariants
 
 1. **Exactly-once claim** — guaranteed by the linearizable CAS in §2a.
-2. **Loss-free steal** — republish-before-release in §2c: a task in flight is
-   recoverable from the global queue before its claim is dropped.
+2. **Loss-free steal** — republish-before-release in §2c: a task in flight is recoverable from the global queue before its claim is dropped.
 3. **Idempotency backstop** — even if 1–2 were violated, an Aggregate task is
    *deterministic*: re-running Partition *p* writes byte-identical Domain Count
    Blobs. So the worst failure mode is wasted work, never a wrong **Top-25 Result**.

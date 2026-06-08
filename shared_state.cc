@@ -14,6 +14,8 @@
 #include <stdexcept>
 #include <unistd.h>
 
+#include "util/file_descriptor.hh"
+
 namespace fs = std::filesystem;
 
 SharedState::~SharedState()
@@ -72,16 +74,18 @@ Result<> LocalFileSharedState::put( const std::string& key, std::string_view dat
    } );
 }
 
+static std::string slurp( const fs::path& p )
+{
+   std::ifstream in( p, std::ios::binary );
+   if ( !in ) throw std::runtime_error( "shared-state key not found: '" + p.filename().string() + "'" );
+   std::ostringstream ss;
+   ss << in.rdbuf();
+   return std::move( ss ).str();
+}
+
 Result<std::string> LocalFileSharedState::get( const std::string& key )
 {
-   return time_op( get_stats_, [&] {
-      const auto path = fs::path( dir_ ) / key;
-      std::ifstream in( path, std::ios::binary );
-      if ( !in ) throw std::runtime_error( "shared-state key not found: '" + key + "'" );
-      std::ostringstream ss;
-      ss << in.rdbuf();
-      return std::move( ss ).str();
-   } );
+   return time_op( get_stats_, [&] { return slurp( fs::path( dir_ ) / key ); } );
 }
 
 Result<std::vector<std::string>> LocalFileSharedState::list( const std::string& prefix )
@@ -114,22 +118,15 @@ Result<> LocalFileSharedState::put_if_absent( const std::string& key, std::strin
    // Conflict result must be produced outside time_op, since try_io collapses
    // every thrown exception to an Io error and would lose the Conflict kind.
    const auto path = ( fs::path( dir_ ) / key ).string();
-   const int fd = ::open( path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644 );
-   if ( fd < 0 ) {
+   const int raw_fd = ::open( path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644 );
+   if ( raw_fd < 0 ) {
       if ( errno == EEXIST ) return Err( Error::conflict( "key already exists: " + key ) );
       return Err( Error::io( "cannot create shared-state key '" + key + "': " + std::strerror( errno ) ) );
    }
+   FileDescriptor file { raw_fd };
    return time_op( put_stats_, [&] {
-      size_t off = 0;
-      while ( off < data.size() ) {
-         const ssize_t n = ::write( fd, data.data() + off, data.size() - off );
-         if ( n < 0 ) {
-            ::close( fd );
-            throw std::runtime_error( "cannot write shared-state key '" + key + "'" );
-         }
-         off += static_cast<size_t>( n );
-      }
-      ::close( fd );
+      if ( auto r = file.write( data ); !r )
+         throw std::runtime_error( "cannot write shared-state key '" + key + "'" );
       // Best-effort etag sidecar; get_with_etag recomputes from data when absent.
       const auto etag = shared_state_compute_etag( data );
       std::ofstream out( fs::path( dir_ ) / etag_path( key ), std::ios::binary | std::ios::trunc );
@@ -148,12 +145,7 @@ Result<> LocalFileSharedState::put_if_match( const std::string& key, std::string
 Result<BlobWithEtag> LocalFileSharedState::get_with_etag( const std::string& key )
 {
    return time_op( get_stats_, [&] {
-      const auto path = fs::path( dir_ ) / key;
-      std::ifstream in( path, std::ios::binary );
-      if ( !in ) throw std::runtime_error( "shared-state key not found: '" + key + "'" );
-      std::ostringstream ss;
-      ss << in.rdbuf();
-      auto data = std::move( ss ).str();
+      auto data = slurp( fs::path( dir_ ) / key );
       const auto etag_file = fs::path( dir_ ) / etag_path( key );
       std::string etag;
       if ( std::ifstream et( etag_file, std::ios::binary ); et ) {
