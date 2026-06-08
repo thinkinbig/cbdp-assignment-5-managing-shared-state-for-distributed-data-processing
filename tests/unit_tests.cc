@@ -302,13 +302,6 @@ void test_scheduler_keys_format()
    CHECK( !parse_scheduler_key_id( "jobs.done.A." ) );
    CHECK( !parse_scheduler_key_id( "jobs.done.A.bad" ) );
    CHECK( !parse_scheduler_key_id( "jobsdoneA4" ) );
-   const auto leader = format_coord_leader_value( "coord-a", 17, 123456 );
-   auto leader_parsed = parse_coord_leader_record( leader );
-   CHECK( leader_parsed );
-   CHECK( leader_parsed->leader_id == "coord-a" );
-   CHECK( leader_parsed->epoch == 17 );
-   CHECK( !coord_leader_lease_expired( leader, 123455 ) );
-   CHECK( coord_leader_lease_expired( leader, 123457 ) );
    CHECK( format_claim_value( 2, 100, 200 ) == "2\t100\t200" );
 }
 

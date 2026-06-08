@@ -37,19 +37,6 @@ constexpr size_t default_subpartitions = 16;
    return 30.0;
 }
 
-[[nodiscard]] int coordinator_leader_ttl_seconds()
-{
-   if ( const char* s = std::getenv( "CBDP_COORD_LEADER_TTL_S" ); s && *s ) {
-      if ( const long v = std::strtol( s, nullptr, 10 ); v > 0 ) return static_cast<int>( v );
-   }
-   return 9;
-}
-
-[[nodiscard]] std::string coordinator_id( const std::string_view listen_port )
-{
-   if ( const char* s = std::getenv( "CBDP_COORD_ID" ); s && *s ) return s;
-   return "coord-" + std::to_string( getpid() ) + '-' + std::string( listen_port );
-}
 
 [[nodiscard]] std::optional<std::string> read_run_phase( SharedState& shared )
 {
@@ -76,42 +63,6 @@ constexpr size_t default_subpartitions = 16;
    return true;
 }
 
-[[nodiscard]] bool try_become_leader( SharedState& shared, std::string_view id, uint64_t& epoch )
-{
-   const int64_t now = scheduler_now_ms();
-   const int64_t lease_until = now + static_cast<int64_t>( coordinator_leader_ttl_seconds() ) * 1000;
-
-   auto leader = shared.get_with_etag( coord_leader_key() );
-   if ( !leader ) {
-      if ( leader.error().kind != Error::Kind::Io ) return false;
-      const uint64_t candidate_epoch = 1;
-      const auto value = format_coord_leader_value( id, candidate_epoch, lease_until );
-      if ( auto r = shared.put_if_absent( coord_leader_key(), value ); !r ) return false;
-      epoch = candidate_epoch;
-      return true;
-   }
-
-   const auto parsed = parse_coord_leader_record( leader->data );
-   if ( parsed && !coord_leader_lease_expired( leader->data, now ) && parsed->leader_id != id ) return false;
-
-   const uint64_t candidate_epoch = parsed ? parsed->epoch + 1 : 1;
-   const auto value = format_coord_leader_value( id, candidate_epoch, lease_until );
-   if ( auto r = shared.put_if_match( coord_leader_key(), value, leader->etag ); !r ) return false;
-   epoch = candidate_epoch;
-   return true;
-}
-
-[[nodiscard]] bool renew_leader_lease( SharedState& shared, std::string_view id, uint64_t epoch )
-{
-   auto leader = shared.get_with_etag( coord_leader_key() );
-   if ( !leader ) return false;
-   auto parsed = parse_coord_leader_record( leader->data );
-   if ( !parsed ) return false;
-   if ( parsed->leader_id != id || parsed->epoch != epoch ) return false;
-   const int64_t lease_until = scheduler_now_ms() + static_cast<int64_t>( coordinator_leader_ttl_seconds() ) * 1000;
-   const auto value = format_coord_leader_value( id, epoch, lease_until );
-   return static_cast<bool>( shared.put_if_match( coord_leader_key(), value, leader->etag ) );
-}
 
 void sanitize_line( std::string& line )
 {
@@ -460,11 +411,7 @@ int main( int argc, char* argv[] )
 
    auto shared = make_shared_state();
    const bool hybrid_mode = scheduler_mode_hybrid();
-   const auto id = coordinator_id( argv[2] );
-   uint64_t epoch = 0;
-   while ( !try_become_leader( *shared, id, epoch ) ) {
-      std::this_thread::sleep_for( std::chrono::seconds( 1 ) );
-   }
+   uint64_t epoch = 1;
    if ( !initialize_run_if_needed( *shared, files_todo, num_subpartitions, hybrid_mode ) ) return 1;
 
    std::string initial_phase = "aggregate";
@@ -484,24 +431,13 @@ int main( int argc, char* argv[] )
 
    static constexpr int idle_timeout_ms = 120000;
    static constexpr int watchdog_tick_ms = 5000;
-   const int leader_renew_ms = std::max( 1000, coordinator_leader_ttl_seconds() * 1000 / 3 );
-   auto last_leader_renew = std::chrono::steady_clock::now();
    while ( !coord.done() ) {
-      const int base_timeout = coord.has_workers() ? watchdog_tick_ms : idle_timeout_ms;
-      const int timeout = std::min( base_timeout, leader_renew_ms );
+      const int timeout = coord.has_workers() ? watchdog_tick_ms : idle_timeout_ms;
       const auto result = loop.wait_next_event( timeout );
       if ( result == EventLoop::Result::Exit ) break;
       if ( result == EventLoop::Result::Timeout && !coord.has_workers() ) {
          std::cerr << "idle timeout: no workers connected, exiting" << std::endl;
          return 1;
-      }
-      const auto now = std::chrono::steady_clock::now();
-      if ( now - last_leader_renew >= std::chrono::milliseconds( leader_renew_ms ) ) {
-         if ( !renew_leader_lease( *shared, id, epoch ) ) {
-            std::cerr << "lost leader lease; exiting for failover" << std::endl;
-            return 1;
-         }
-         last_leader_renew = now;
       }
       coord.reclaim_stale_jobs();
    }

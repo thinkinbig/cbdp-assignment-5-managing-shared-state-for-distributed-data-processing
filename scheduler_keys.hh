@@ -15,8 +15,6 @@
 
 [[nodiscard]] inline std::string meta_num_subpartitions_key() { return "meta.num_subpartitions"; }
 
-[[nodiscard]] inline std::string coord_leader_key() { return "coord.leader"; }
-
 [[nodiscard]] inline std::string pending_aggregate_key( size_t partition_id )
 {
    return "jobs.pending.A." + std::to_string( partition_id );
@@ -53,40 +51,6 @@
 
 [[nodiscard]] inline std::string done_aggregate_prefix() { return "jobs.done.A."; }
 
-[[nodiscard]] inline std::string format_coord_leader_value( std::string_view leader_id, uint64_t epoch, int64_t lease_until_ms )
-{
-   return std::string( leader_id ) + '\t' + std::to_string( epoch ) + '\t' + std::to_string( lease_until_ms );
-}
-
-struct CoordinatorLeaderRecord
-{
-   std::string leader_id;
-   uint64_t epoch = 0;
-   int64_t lease_until_ms = 0;
-};
-
-[[nodiscard]] inline std::optional<CoordinatorLeaderRecord> parse_coord_leader_record( std::string_view record )
-{
-   const auto t1 = record.find( '\t' );
-   if ( t1 == std::string_view::npos ) return std::nullopt;
-   const auto t2 = record.find( '\t', t1 + 1 );
-   if ( t2 == std::string_view::npos ) return std::nullopt;
-   try {
-      CoordinatorLeaderRecord leader;
-      leader.leader_id = std::string( record.substr( 0, t1 ) );
-      leader.epoch = static_cast<uint64_t>( std::stoull( std::string( record.substr( t1 + 1, t2 - t1 - 1 ) ) ) );
-      leader.lease_until_ms = std::stoll( std::string( record.substr( t2 + 1 ) ) );
-      return leader;
-   } catch ( ... ) {
-      return std::nullopt;
-   }
-}
-
-[[nodiscard]] inline bool coord_leader_lease_expired( std::string_view record, int64_t now_ms )
-{
-   if ( const auto leader = parse_coord_leader_record( record ) ) return leader->lease_until_ms < now_ms;
-   return true;
-}
 
 /// Parse the numeric id after the last '.' in a scheduler key.
 /// Returns nullopt for malformed keys.
