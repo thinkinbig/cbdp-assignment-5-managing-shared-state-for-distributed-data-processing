@@ -1,6 +1,6 @@
 #include "CurlEasyPtr.h"
 #include "address.hh"
-#include "shared_state.hh"
+#include "shared_state_factory.hh"
 #include "socket.hh"
 #include "worker_session.hh"
 
@@ -9,6 +9,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <variant>
 
 int main( int argc, char* argv[] )
 {
@@ -19,11 +20,6 @@ int main( int argc, char* argv[] )
 
    const std::string coord_host = argv[1];
    const std::string coord_port = argv[2];
-   auto shared = make_shared_state();
-   if ( auto r = shared->warmup(); !r ) {
-      std::cerr << "shared-state warmup(" << r.error().kind_str() << "): " << r.error().message << std::endl;
-   }
-
    auto curl_setup = CurlGlobalSetup();
    auto curl = CurlEasyPtr::easyInit();
 
@@ -40,14 +36,24 @@ int main( int argc, char* argv[] )
       return std::nullopt;
    };
 
-   bool ever_connected = false;
-   auto sock = connect_to_coordinator( std::chrono::seconds { 120 } );
-   while ( sock ) {
-      ever_connected = true;
-      run_worker_session( *sock, curl, *shared );
-      sock = connect_to_coordinator( std::chrono::seconds { 120 } );
-   }
-   if ( !ever_connected ) std::cerr << "connect() failed, coordinator unreachable" << std::endl;
+   // Resolve the backend once; the visited lambda is monomorphized per backend
+   // so run_worker_session dispatches its shared-state ops statically.
+   auto shared_v = make_any_shared_state();
+   std::visit(
+      [&]( auto& shared ) {
+         if ( auto r = shared.warmup(); !r ) {
+            std::cerr << "shared-state warmup(" << r.error().kind_str() << "): " << r.error().message << std::endl;
+         }
+         bool ever_connected = false;
+         auto sock = connect_to_coordinator( std::chrono::seconds { 120 } );
+         while ( sock ) {
+            ever_connected = true;
+            run_worker_session( *sock, curl, shared );
+            sock = connect_to_coordinator( std::chrono::seconds { 120 } );
+         }
+         if ( !ever_connected ) std::cerr << "connect() failed, coordinator unreachable" << std::endl;
+      },
+      shared_v );
 
    return 0;
 }

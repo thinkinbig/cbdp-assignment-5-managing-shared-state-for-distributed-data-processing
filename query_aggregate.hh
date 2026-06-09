@@ -1,12 +1,16 @@
-#include "query_phases.hh"
+#pragma once
 
 #include "CurlEasyPtr.h"
 #include "domain.hh"
 #include "line_stream.hh"
 #include "parallel.hh"
+#include "result.hh"
+#include "shared_state_base.hh"
 #include "state_keys.hh"
+#include "protocol/task.hh"
 
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -15,9 +19,9 @@
 #include <unistd.h>
 #include <vector>
 
-namespace {
+namespace aggregate_detail {
 
-[[nodiscard]] std::string_view url_column( std::string_view row )
+[[nodiscard]] inline std::string_view url_column( std::string_view row )
 {
    const auto tab = row.find( '\t' );
    if ( tab == std::string_view::npos ) return {};
@@ -35,7 +39,7 @@ struct sv_hash
 };
 using HetCounts = std::unordered_map<std::string, uint64_t, sv_hash, std::equal_to<>>;
 
-void count_row( HetCounts& totals, uint64_t& rows, std::string_view row )
+inline void count_row( HetCounts& totals, uint64_t& rows, std::string_view row )
 {
    const auto col = url_column( row );
    if ( col.empty() ) return;
@@ -48,7 +52,8 @@ void count_row( HetCounts& totals, uint64_t& rows, std::string_view row )
    }
 }
 
-[[nodiscard]] Result<> write_aggregate_buckets( HetCounts& totals, SharedState& shared, const Task& task )
+template<SharedStateLike S>
+[[nodiscard]] Result<> write_aggregate_buckets( HetCounts& totals, S& shared, const Task& task )
 {
    std::vector<std::string> buckets( task.num_subpartitions );
    for ( const auto& [domain, count] : totals ) {
@@ -65,10 +70,14 @@ void count_row( HetCounts& totals, uint64_t& rows, std::string_view row )
    } );
 }
 
-} // namespace
+} // namespace aggregate_detail
 
-Result<uint64_t> run_aggregate( CurlEasyPtr& curl, SharedState& shared, const Task& task )
+/// **Aggregate** phase: download one **Partition**, count domains, write **Domain Count Blobs**.
+/// Returns rows processed.
+template<SharedStateLike S>
+[[nodiscard]] Result<uint64_t> run_aggregate( CurlEasyPtr& curl, S& shared, const Task& task )
 {
+   using namespace aggregate_detail;
    HetCounts totals;
    uint64_t rows = 0;
    const auto t_start = std::chrono::steady_clock::now();

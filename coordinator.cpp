@@ -9,7 +9,7 @@
 #include "scheduler_keys.hh"
 #include "protocol/framed_session.hh"
 #include "protocol/scheduler_messages.hh"
-#include "shared_state.hh"
+#include "shared_state_factory.hh"
 #include "socket.hh"
 
 #include <algorithm>
@@ -23,6 +23,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <unistd.h>
+#include <variant>
 #include <vector>
 
 namespace {
@@ -38,14 +39,16 @@ constexpr size_t default_subpartitions = 16;
 }
 
 
-[[nodiscard]] std::optional<std::string> read_run_phase( SharedState& shared )
+template<SharedStateLike S>
+[[nodiscard]] std::optional<std::string> read_run_phase( S& shared )
 {
    auto phase = shared.get( meta_phase_key() );
    if ( phase ) return *phase;
    return std::nullopt;
 }
 
-[[nodiscard]] bool initialize_run_if_needed( SharedState& shared, const std::vector<std::string>& urls, size_t num_subpartitions,
+template<SharedStateLike S>
+[[nodiscard]] bool initialize_run_if_needed( S& shared, const std::vector<std::string>& urls, size_t num_subpartitions,
                                              bool hybrid_mode )
 {
    auto phase = read_run_phase( shared );
@@ -83,10 +86,11 @@ struct WorkerState
    std::chrono::steady_clock::time_point last_heartbeat = std::chrono::steady_clock::now();
 };
 
+template<SharedStateLike S>
 class Coordinator
 {
 public:
-   Coordinator( EventLoop& loop, size_t worker_cat, SharedState& shared, const std::vector<std::string>& urls,
+   Coordinator( EventLoop& loop, size_t worker_cat, S& shared, const std::vector<std::string>& urls,
                 size_t num_subpartitions, std::string initial_phase, uint64_t epoch )
       : loop_( loop ), worker_cat_( worker_cat ), shared_( shared ), jobs_( urls, num_subpartitions ),
         urls_( urls ), num_subpartitions_( num_subpartitions ), hybrid_mode_( scheduler_mode_hybrid() ),
@@ -356,7 +360,7 @@ private:
 
    EventLoop& loop_;
    size_t worker_cat_;
-   SharedState& shared_;
+   S& shared_;
    JobQueue jobs_;
    std::vector<std::string> urls_;
    size_t num_subpartitions_;
@@ -409,50 +413,60 @@ int main( int argc, char* argv[] )
       return 1;
    }
 
-   auto shared = make_shared_state();
    const bool hybrid_mode = scheduler_mode_hybrid();
-   uint64_t epoch = 1;
-   if ( !initialize_run_if_needed( *shared, files_todo, num_subpartitions, hybrid_mode ) ) return 1;
+   const char* listen_port = argv[2];
 
-   std::string initial_phase = "aggregate";
-   if ( auto phase = read_run_phase( *shared ) ) initial_phase = *phase;
+   // Resolve the backend once and monomorphize the whole run for it: every
+   // shared-state op inside the visited lambda (and the Coordinator it builds)
+   // dispatches statically.
+   auto shared_v = make_any_shared_state();
+   return std::visit(
+      [&]( auto& shared ) -> int {
+         uint64_t epoch = 1;
+         if ( !initialize_run_if_needed( shared, files_todo, num_subpartitions, hybrid_mode ) ) return 1;
 
-   auto listener_r = tcp_listen( Address( "0.0.0.0", argv[2] ) );
-   if ( !listener_r ) {
-      std::cerr << "tcp_listen(" << listener_r.error().kind_str() << "): " << listener_r.error().message << std::endl;
-      return 1;
-   }
-   TCPSocket listener = *std::move( listener_r );
+         std::string initial_phase = "aggregate";
+         if ( auto phase = read_run_phase( shared ) ) initial_phase = *phase;
 
-   EventLoop loop;
-   const size_t worker_cat = loop.add_category( "worker" );
-   Coordinator coord( loop, worker_cat, *shared, files_todo, num_subpartitions, initial_phase, epoch );
-   loop.add_rule( "listener", listener, Direction::In, [&] { coord.on_listener_readable( listener ); } );
+         auto listener_r = tcp_listen( Address( "0.0.0.0", listen_port ) );
+         if ( !listener_r ) {
+            std::cerr << "tcp_listen(" << listener_r.error().kind_str() << "): " << listener_r.error().message
+                      << std::endl;
+            return 1;
+         }
+         TCPSocket listener = *std::move( listener_r );
 
-   static constexpr int idle_timeout_ms = 120000;
-   static constexpr int watchdog_tick_ms = 5000;
-   while ( !coord.done() ) {
-      const int timeout = coord.has_workers() ? watchdog_tick_ms : idle_timeout_ms;
-      const auto result = loop.wait_next_event( timeout );
-      if ( result == EventLoop::Result::Exit ) break;
-      if ( result == EventLoop::Result::Timeout && !coord.has_workers() ) {
-         std::cerr << "idle timeout: no workers connected, exiting" << std::endl;
-         return 1;
-      }
-      coord.reclaim_stale_jobs();
-   }
+         EventLoop loop;
+         const size_t worker_cat = loop.add_category( "worker" );
+         Coordinator coord( loop, worker_cat, shared, files_todo, num_subpartitions, initial_phase, epoch );
+         loop.add_rule( "listener", listener, Direction::In, [&] { coord.on_listener_readable( listener ); } );
 
-   if ( !coord.done() ) {
-      std::cerr << "event loop exited before work completed" << std::endl;
-      return 1;
-   }
+         static constexpr int idle_timeout_ms = 120000;
+         static constexpr int watchdog_tick_ms = 5000;
+         while ( !coord.done() ) {
+            const int timeout = coord.has_workers() ? watchdog_tick_ms : idle_timeout_ms;
+            const auto result = loop.wait_next_event( timeout );
+            if ( result == EventLoop::Result::Exit ) break;
+            if ( result == EventLoop::Result::Timeout && !coord.has_workers() ) {
+               std::cerr << "idle timeout: no workers connected, exiting" << std::endl;
+               return 1;
+            }
+            coord.reclaim_stale_jobs();
+         }
 
-   const auto collect_start = std::chrono::steady_clock::now();
-   if ( auto r = print_overall_top25( *shared, num_subpartitions ); !r ) {
-      std::cerr << "collect results(" << r.error().kind_str() << "): " << r.error().message << std::endl;
-      return 1;
-   }
-   const std::chrono::duration<double> collect_dt = std::chrono::steady_clock::now() - collect_start;
-   std::cerr << "collect phase complete (" << collect_dt.count() << " s)" << std::endl;
-   return 0;
+         if ( !coord.done() ) {
+            std::cerr << "event loop exited before work completed" << std::endl;
+            return 1;
+         }
+
+         const auto collect_start = std::chrono::steady_clock::now();
+         if ( auto r = print_overall_top25( shared, num_subpartitions ); !r ) {
+            std::cerr << "collect results(" << r.error().kind_str() << "): " << r.error().message << std::endl;
+            return 1;
+         }
+         const std::chrono::duration<double> collect_dt = std::chrono::steady_clock::now() - collect_start;
+         std::cerr << "collect phase complete (" << collect_dt.count() << " s)" << std::endl;
+         return 0;
+      },
+      shared_v );
 }

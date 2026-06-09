@@ -1,6 +1,6 @@
 #include "worker_p2p.hh"
 
-#include "distributed_scheduler.hh"
+#include "steal_interface.hh"
 #include "protocol/framed_session.hh"
 #include "protocol/p2p_messages.hh"
 
@@ -19,7 +19,7 @@ namespace {
 
 WorkerP2P::~WorkerP2P() { stop_listener(); }
 
-Result<> WorkerP2P::start_listener( std::string host, std::string port, DistributedScheduler* scheduler )
+Result<> WorkerP2P::start_listener( std::string host, std::string port, StealInterface* scheduler )
 {
    scheduler_.store( scheduler );
    auto listener_r = tcp_listen( Address( host, port ) );
@@ -54,7 +54,7 @@ void WorkerP2P::serve_loop()
       auto req = read_one_frame( conn );
       if ( !req ) continue;
       if ( *req != steal_request_payload ) continue;
-      DistributedScheduler* scheduler = scheduler_.load();
+      StealInterface* scheduler = scheduler_.load();
       auto stolen = scheduler ? scheduler->pop_stealable_tail() : std::nullopt;
       if ( !stolen ) {
          (void)write_length_prefixed( conn, steal_empty_payload );

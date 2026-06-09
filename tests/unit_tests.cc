@@ -11,7 +11,7 @@
 #include "protocol/scheduler_messages.hh"
 #include "protocol/task.hh"
 #include "scheduler_keys.hh"
-#include "shared_state.hh"
+#include "local_shared_state.hh"
 #include "state_keys.hh"
 
 #include <arpa/inet.h>

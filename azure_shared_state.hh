@@ -1,14 +1,14 @@
 #pragma once
 
 #include "AzureBlobClient.h"
-#include "shared_state.hh"
+#include "shared_state_base.hh"
 
 #include <string>
 
 /// Shared state backed by Azure Blob storage. Every key is one block blob in a
 /// single container; `list(prefix)` filters the container's blob names. This is
 /// the cross-machine backend used in the Azure deployment (Section 1).
-class AzureBlobSharedState : public SharedState
+class AzureBlobSharedState : public SharedStateBase<AzureBlobSharedState>
 {
    AzureBlobClient client_;
    std::string container_;
@@ -21,17 +21,15 @@ public:
    AzureBlobSharedState( const std::string& accountName, const std::string& accessToken, std::string container );
 
    /// Create the container if needed and remove any blobs left from a prior run.
-   [[nodiscard]] Result<> reset() override;
+   [[nodiscard]] Result<> reset();
 
-   [[nodiscard]] Result<> put( const std::string& key, std::string_view data ) override;
-   [[nodiscard]] Result<std::string> get( const std::string& key ) override;
-   [[nodiscard]] Result<std::vector<std::string>> list( const std::string& prefix ) override;
-   [[nodiscard]] Result<> put_if_absent( const std::string& key, std::string_view data ) override;
-   [[nodiscard]] Result<> put_if_match( const std::string& key, std::string_view data, std::string_view etag ) override;
-   [[nodiscard]] Result<BlobWithEtag> get_with_etag( const std::string& key ) override;
-   [[nodiscard]] Result<> remove( const std::string& key ) override;
+   [[nodiscard]] Result<> put( const std::string& key, std::string_view data );
+   [[nodiscard]] Result<std::string> get( const std::string& key );
+   [[nodiscard]] Result<std::vector<std::string>> list( const std::string& prefix );
+   [[nodiscard]] Result<> put_if_absent( const std::string& key, std::string_view data );
+   [[nodiscard]] Result<> put_if_match( const std::string& key, std::string_view data, std::string_view etag );
+   [[nodiscard]] Result<BlobWithEtag> get_with_etag( const std::string& key );
+   [[nodiscard]] Result<> remove( const std::string& key );
 
-   /// Prime the TLS session + auth + client thread pool with one throwaway list,
-   /// so the first real put/get does not pay the cold-start latency.
-   [[nodiscard]] Result<> warmup() override;
+   [[nodiscard]] Result<> warmup();
 };

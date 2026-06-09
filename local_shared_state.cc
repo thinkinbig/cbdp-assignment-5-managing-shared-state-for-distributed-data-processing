@@ -1,10 +1,11 @@
-#include "shared_state.hh"
+#include "local_shared_state.hh"
 
 #include "shared_state_etag.hh"
+#include "util/file_descriptor.hh"
 
 #include <atomic>
 #include <cerrno>
-#include <cstdio>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
@@ -14,27 +15,25 @@
 #include <stdexcept>
 #include <unistd.h>
 
-#include "util/file_descriptor.hh"
-
 namespace fs = std::filesystem;
 
-SharedState::~SharedState()
+namespace {
+[[nodiscard]] std::string slurp( const fs::path& p )
 {
-   const char* on = std::getenv( "CBDP_STATS" );
-   if ( !on || !*on ) return;
-   const auto line = [pid = getpid()]( const char* name, const OpStats& st ) {
-      if ( st.count == 0 ) return;
-      std::fprintf( stderr, "[stats pid=%d] %-5s %6llu ops  %8.3f s total  %7.2f ms/op\n", pid, name,
-                    static_cast<unsigned long long>( st.count ), st.total_s,
-                    1000.0 * st.total_s / static_cast<double>( st.count ) );
-   };
-   line( "reset", reset_stats_ );
-   line( "put", put_stats_ );
-   line( "get", get_stats_ );
-   line( "list", list_stats_ );
+   std::ifstream in( p, std::ios::binary );
+   if ( !in ) throw std::runtime_error( "shared-state key not found: '" + p.filename().string() + "'" );
+   std::ostringstream ss;
+   ss << in.rdbuf();
+   return std::move( ss ).str();
 }
+} // namespace
 
 LocalFileSharedState::LocalFileSharedState( std::string dir ) : dir_( std::move( dir ) ) {}
+
+std::string LocalFileSharedState::etag_path( const std::string& key )
+{
+   return shared_state_etag_sidecar_key( key );
+}
 
 Result<> LocalFileSharedState::reset()
 {
@@ -74,15 +73,6 @@ Result<> LocalFileSharedState::put( const std::string& key, std::string_view dat
    } );
 }
 
-static std::string slurp( const fs::path& p )
-{
-   std::ifstream in( p, std::ios::binary );
-   if ( !in ) throw std::runtime_error( "shared-state key not found: '" + p.filename().string() + "'" );
-   std::ostringstream ss;
-   ss << in.rdbuf();
-   return std::move( ss ).str();
-}
-
 Result<std::string> LocalFileSharedState::get( const std::string& key )
 {
    return time_op( get_stats_, [&] { return slurp( fs::path( dir_ ) / key ); } );
@@ -102,11 +92,6 @@ Result<std::vector<std::string>> LocalFileSharedState::list( const std::string& 
       }
       return keys;
    } );
-}
-
-std::string LocalFileSharedState::etag_path( const std::string& key )
-{
-   return shared_state_etag_sidecar_key( key );
 }
 
 Result<> LocalFileSharedState::put_if_absent( const std::string& key, std::string_view data )

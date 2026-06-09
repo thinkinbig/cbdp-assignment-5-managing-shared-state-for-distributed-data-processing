@@ -10,7 +10,7 @@
 #include <string>
 #include <thread>
 
-class DistributedScheduler;
+class StealInterface;
 
 /// P2P steal RPC: single-task steals from peer deques.
 class WorkerP2P
@@ -22,13 +22,13 @@ public:
    WorkerP2P( const WorkerP2P& ) = delete;
    WorkerP2P& operator=( const WorkerP2P& ) = delete;
 
-   [[nodiscard]] Result<> start_listener( std::string host, std::string port, DistributedScheduler* scheduler );
+   [[nodiscard]] Result<> start_listener( std::string host, std::string port, StealInterface* scheduler );
    void stop_listener();
 
    /// Update the scheduler the serve loop steals from (the scheduler is created
    /// only after the coordinator assigns a worker id, i.e. after the listener
    /// is already bound so we can advertise its real port).
-   void set_scheduler( DistributedScheduler* scheduler ) { scheduler_.store( scheduler ); }
+   void set_scheduler( StealInterface* scheduler ) { scheduler_.store( scheduler ); }
 
    /// Actual bound port (host byte order) as a string; empty if not listening.
    [[nodiscard]] std::string local_port() const;
@@ -40,6 +40,6 @@ private:
 
    std::atomic<bool> running_ { false };
    std::thread server_thread_;
-   std::atomic<DistributedScheduler*> scheduler_ { nullptr };
+   std::atomic<StealInterface*> scheduler_ { nullptr };
    std::optional<TCPSocket> listener_;
 };
