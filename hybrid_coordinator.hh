@@ -9,7 +9,7 @@
 #include <vector>
 
 /// Seed shared-state keys for hybrid aggregate scheduling.
-template<SharedStateLike S>
+template<AtomicSharedStateLike S>
 [[nodiscard]] Result<> bootstrap_hybrid_jobs( S& shared, const std::vector<std::string>& urls, size_t num_subpartitions )
 {
    if ( auto r = shared.put( meta_phase_key(), "aggregate" ); !r ) return Err( std::move( r ).error() );
@@ -26,7 +26,7 @@ template<SharedStateLike S>
 }
 
 /// Return expired aggregate claims to the shared pending queue.
-template<SharedStateLike S>
+template<AtomicSharedStateLike S>
 void reclaim_expired_claims( S& shared, const std::vector<std::string>& urls, size_t num_subpartitions )
 {
    const auto keys = shared.list( claim_aggregate_prefix() );

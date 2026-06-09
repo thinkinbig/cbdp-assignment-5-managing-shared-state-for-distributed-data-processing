@@ -47,7 +47,7 @@ template<SharedStateLike S>
    return std::nullopt;
 }
 
-template<SharedStateLike S>
+template<AtomicSharedStateLike S>
 [[nodiscard]] bool initialize_run_if_needed( S& shared, const std::vector<std::string>& urls, size_t num_subpartitions,
                                              bool hybrid_mode )
 {

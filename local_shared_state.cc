@@ -35,63 +35,57 @@ std::string LocalFileSharedState::etag_path( const std::string& key )
    return shared_state_etag_sidecar_key( key );
 }
 
-Result<> LocalFileSharedState::reset()
+void LocalFileSharedState::reset_impl()
 {
-   return time_op( reset_stats_, [&] {
-      std::error_code ec;
-      fs::remove_all( dir_, ec );
-      fs::create_directories( dir_, ec );
-      if ( ec ) throw std::runtime_error( "cannot create shared-state dir '" + dir_ + "': " + ec.message() );
-   } );
+   std::error_code ec;
+   fs::remove_all( dir_, ec );
+   fs::create_directories( dir_, ec );
+   if ( ec ) throw std::runtime_error( "cannot create shared-state dir '" + dir_ + "': " + ec.message() );
 }
 
-Result<> LocalFileSharedState::put( const std::string& key, std::string_view data )
+void LocalFileSharedState::put_impl( const std::string& key, std::string_view data )
 {
-   return time_op( put_stats_, [&] {
-      // Write to a temp file then rename, so readers never observe a partial blob.
-      // The temp name is unique per process+call: a shared "<key>.tmp" lets two
-      // concurrent writers of the same key clobber each other's staging file,
-      // surfacing as "cannot rename: No such file" when the loser's rename runs
-      // after the winner already moved the temp away.
-      static std::atomic<uint64_t> tmp_seq { 0 };
-      const auto path = fs::path( dir_ ) / key;
-      const auto tmp = fs::path( dir_ )
-         / ( key + '.' + std::to_string( getpid() ) + '.' + std::to_string( tmp_seq++ ) + ".tmp" );
-      {
-         std::ofstream out( tmp, std::ios::binary | std::ios::trunc );
-         if ( !out ) throw std::runtime_error( "cannot write shared-state key '" + key + "'" );
-         out.write( data.data(), static_cast<std::streamsize>( data.size() ) );
-      }
-      fs::rename( tmp, path );
-      const auto etag = shared_state_compute_etag( data );
-      const auto etag_file = fs::path( dir_ ) / shared_state_etag_sidecar_key( key );
-      {
-         std::ofstream out( etag_file, std::ios::binary | std::ios::trunc );
-         if ( !out ) throw std::runtime_error( "cannot write etag for '" + key + "'" );
-         out.write( etag.data(), static_cast<std::streamsize>( etag.size() ) );
-      }
-   } );
+   // Write to a temp file then rename, so readers never observe a partial blob.
+   // The temp name is unique per process+call: a shared "<key>.tmp" lets two
+   // concurrent writers of the same key clobber each other's staging file,
+   // surfacing as "cannot rename: No such file" when the loser's rename runs
+   // after the winner already moved the temp away.
+   static std::atomic<uint64_t> tmp_seq { 0 };
+   const auto path = fs::path( dir_ ) / key;
+   const auto tmp = fs::path( dir_ )
+      / ( key + '.' + std::to_string( getpid() ) + '.' + std::to_string( tmp_seq++ ) + ".tmp" );
+   {
+      std::ofstream out( tmp, std::ios::binary | std::ios::trunc );
+      if ( !out ) throw std::runtime_error( "cannot write shared-state key '" + key + "'" );
+      out.write( data.data(), static_cast<std::streamsize>( data.size() ) );
+   }
+   fs::rename( tmp, path );
+   const auto etag = shared_state_compute_etag( data );
+   const auto etag_file = fs::path( dir_ ) / shared_state_etag_sidecar_key( key );
+   {
+      std::ofstream out( etag_file, std::ios::binary | std::ios::trunc );
+      if ( !out ) throw std::runtime_error( "cannot write etag for '" + key + "'" );
+      out.write( etag.data(), static_cast<std::streamsize>( etag.size() ) );
+   }
 }
 
-Result<std::string> LocalFileSharedState::get( const std::string& key )
+std::string LocalFileSharedState::get_impl( const std::string& key )
 {
-   return time_op( get_stats_, [&] { return slurp( fs::path( dir_ ) / key ); } );
+   return slurp( fs::path( dir_ ) / key );
 }
 
-Result<std::vector<std::string>> LocalFileSharedState::list( const std::string& prefix )
+std::vector<std::string> LocalFileSharedState::list_impl( const std::string& prefix )
 {
-   return time_op( list_stats_, [&] {
-      std::vector<std::string> keys;
-      for ( const auto& entry : fs::directory_iterator( dir_ ) ) {
-         if ( !entry.is_regular_file() ) continue;
-         auto name = entry.path().filename().string();
-         // Skip staging/etag sidecars written by put().
-         if ( name.rfind( prefix, 0 ) == 0 && !name.ends_with( ".tmp" ) && !name.ends_with( ".etag" ) ) {
-            keys.push_back( std::move( name ) );
-         }
+   std::vector<std::string> keys;
+   for ( const auto& entry : fs::directory_iterator( dir_ ) ) {
+      if ( !entry.is_regular_file() ) continue;
+      auto name = entry.path().filename().string();
+      // Skip staging/etag sidecars written by put().
+      if ( name.rfind( prefix, 0 ) == 0 && !name.ends_with( ".tmp" ) && !name.ends_with( ".etag" ) ) {
+         keys.push_back( std::move( name ) );
       }
-      return keys;
-   } );
+   }
+   return keys;
 }
 
 Result<> LocalFileSharedState::put_if_absent( const std::string& key, std::string_view data )
@@ -127,30 +121,26 @@ Result<> LocalFileSharedState::put_if_match( const std::string& key, std::string
    return put( key, data );
 }
 
-Result<BlobWithEtag> LocalFileSharedState::get_with_etag( const std::string& key )
+BlobWithEtag LocalFileSharedState::get_with_etag_impl( const std::string& key )
 {
-   return time_op( get_stats_, [&] {
-      auto data = slurp( fs::path( dir_ ) / key );
-      const auto etag_file = fs::path( dir_ ) / etag_path( key );
-      std::string etag;
-      if ( std::ifstream et( etag_file, std::ios::binary ); et ) {
-         std::ostringstream ess;
-         ess << et.rdbuf();
-         etag = std::move( ess ).str();
-      } else {
-         etag = shared_state_compute_etag( data );
-      }
-      return BlobWithEtag { std::move( data ), std::move( etag ) };
-   } );
+   auto data = slurp( fs::path( dir_ ) / key );
+   const auto etag_file = fs::path( dir_ ) / etag_path( key );
+   std::string etag;
+   if ( std::ifstream et( etag_file, std::ios::binary ); et ) {
+      std::ostringstream ess;
+      ess << et.rdbuf();
+      etag = std::move( ess ).str();
+   } else {
+      etag = shared_state_compute_etag( data );
+   }
+   return BlobWithEtag { std::move( data ), std::move( etag ) };
 }
 
-Result<> LocalFileSharedState::remove( const std::string& key )
+void LocalFileSharedState::remove_impl( const std::string& key )
 {
-   return time_op( put_stats_, [&] {
-      std::error_code ec;
-      fs::remove( fs::path( dir_ ) / key, ec );
-      fs::remove( fs::path( dir_ ) / etag_path( key ), ec );
-   } );
+   std::error_code ec;
+   fs::remove( fs::path( dir_ ) / key, ec );
+   fs::remove( fs::path( dir_ ) / etag_path( key ), ec );
 }
 
 std::string shared_state_dir()

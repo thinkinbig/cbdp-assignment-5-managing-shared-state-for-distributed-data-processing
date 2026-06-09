@@ -114,7 +114,7 @@ void central_assignment_loop( TCPSocket& sock, CurlEasyPtr& curl, S& shared, Fra
    }
 }
 
-template<SharedStateLike S>
+template<AtomicSharedStateLike S>
 void hybrid_aggregate_loop( TCPSocket& sock, FramedSession& session, CurlEasyPtr& curl, S& shared,
                             DistributedScheduler<S>& scheduler, WorkerP2P& p2p, CoordInbox& inbox )
 {
@@ -189,7 +189,7 @@ void hybrid_aggregate_loop( TCPSocket& sock, FramedSession& session, CurlEasyPtr
 
 /// Run one coordinator session: hello/ack, optional hybrid aggregate phase,
 /// then central merge dispatch (also used for full central mode).
-template<SharedStateLike S>
+template<AtomicSharedStateLike S>
 void run_worker_session( TCPSocket& sock, CurlEasyPtr& curl, S& shared )
 {
    using namespace session_detail;

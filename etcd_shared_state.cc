@@ -8,44 +8,36 @@ EtcdSharedState::EtcdSharedState( std::string endpoint, std::string prefix )
 {
 }
 
-Result<> EtcdSharedState::reset()
+void EtcdSharedState::reset_impl()
 {
-   return time_op( reset_stats_, [&] {
-      // Delete all keys in our namespace prefix so stale data from a prior run
-      // cannot bleed into this one (mirrors LocalFile's remove_all + recreate).
-      if ( auto r = client_.del_prefix( "" ); !r )
-         throw std::runtime_error( r.error().message );
-   } );
+   // Delete all keys in our namespace prefix so stale data from a prior run
+   // cannot bleed into this one (mirrors LocalFile's remove_all + recreate).
+   if ( auto r = client_.del_prefix( "" ); !r )
+      throw std::runtime_error( r.error().message );
 }
 
-Result<> EtcdSharedState::put( const std::string& key, std::string_view data )
+void EtcdSharedState::put_impl( const std::string& key, std::string_view data )
 {
-   return time_op( put_stats_, [&] {
-      if ( auto r = client_.put( key, data ); !r )
-         throw std::runtime_error( r.error().message );
-   } );
+   if ( auto r = client_.put( key, data ); !r )
+      throw std::runtime_error( r.error().message );
 }
 
-Result<std::string> EtcdSharedState::get( const std::string& key )
+std::string EtcdSharedState::get_impl( const std::string& key )
 {
-   return time_op( get_stats_, [&] {
-      auto r = client_.get( key );
-      if ( !r ) throw std::runtime_error( r.error().message );
-      if ( !*r ) throw std::runtime_error( "shared-state key not found: " + key );
-      return std::move( ( *r )->value );
-   } );
+   auto r = client_.get( key );
+   if ( !r ) throw std::runtime_error( r.error().message );
+   if ( !*r ) throw std::runtime_error( "shared-state key not found: " + key );
+   return std::move( ( *r )->value );
 }
 
-Result<std::vector<std::string>> EtcdSharedState::list( const std::string& prefix )
+std::vector<std::string> EtcdSharedState::list_impl( const std::string& prefix )
 {
-   return time_op( list_stats_, [&] {
-      auto r = client_.get_prefix( prefix );
-      if ( !r ) throw std::runtime_error( r.error().message );
-      std::vector<std::string> keys;
-      keys.reserve( r->size() );
-      for ( auto& kv : *r ) keys.push_back( std::move( kv.key ) );
-      return keys;
-   } );
+   auto r = client_.get_prefix( prefix );
+   if ( !r ) throw std::runtime_error( r.error().message );
+   std::vector<std::string> keys;
+   keys.reserve( r->size() );
+   for ( auto& kv : *r ) keys.push_back( std::move( kv.key ) );
+   return keys;
 }
 
 Result<> EtcdSharedState::put_if_absent( const std::string& key, std::string_view data )
@@ -79,20 +71,16 @@ Result<> EtcdSharedState::put_if_match( const std::string& key, std::string_view
    return {};
 }
 
-Result<BlobWithEtag> EtcdSharedState::get_with_etag( const std::string& key )
+BlobWithEtag EtcdSharedState::get_with_etag_impl( const std::string& key )
 {
-   return time_op( get_stats_, [&]() -> BlobWithEtag {
-      auto r = client_.get( key );
-      if ( !r ) throw std::runtime_error( r.error().message );
-      if ( !*r ) throw std::runtime_error( "shared-state key not found: " + key );
-      return BlobWithEtag { std::move( ( *r )->value ), std::to_string( ( *r )->mod_revision ) };
-   } );
+   auto r = client_.get( key );
+   if ( !r ) throw std::runtime_error( r.error().message );
+   if ( !*r ) throw std::runtime_error( "shared-state key not found: " + key );
+   return BlobWithEtag { std::move( ( *r )->value ), std::to_string( ( *r )->mod_revision ) };
 }
 
-Result<> EtcdSharedState::remove( const std::string& key )
+void EtcdSharedState::remove_impl( const std::string& key )
 {
-   return time_op( put_stats_, [&] {
-      if ( auto r = client_.del( key ); !r )
-         throw std::runtime_error( r.error().message );
-   } );
+   if ( auto r = client_.del( key ); !r )
+      throw std::runtime_error( r.error().message );
 }

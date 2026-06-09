@@ -14,49 +14,43 @@ AzureBlobSharedState::AzureBlobSharedState( const std::string& accountName, cons
    client_.useContainer( container_ );
 }
 
-Result<> AzureBlobSharedState::reset()
+void AzureBlobSharedState::reset_impl()
 {
-   return time_op( reset_stats_, [&] {
-      client_.ensureContainer( container_ );
-      // Clear blobs left from a previous run so stale aggregates/results cannot
-      // leak into this one (we keep the container to avoid Azure's delete/create
-      // propagation delay). The deletes are independent, so fan them out instead
-      // of paying one round-trip per blob serially — this is the bulk of reset's
-      // cost on Azure (~1600 blobs). parallel_for re-throws into try_io on error.
-      const auto names = client_.listBlobs();
-      if ( auto r = parallel_for( names.size(), blob_parallelism(),
-                                  [&]( size_t i ) -> Result<> {
-                                     client_.deleteBlob( names[i] );
-                                     return {};
-                                  } );
-           !r )
-         throw std::runtime_error( r.error().message );
-   } );
+   client_.ensureContainer( container_ );
+   // Clear blobs left from a previous run so stale aggregates/results cannot
+   // leak into this one (we keep the container to avoid Azure's delete/create
+   // propagation delay). The deletes are independent, so fan them out instead
+   // of paying one round-trip per blob serially — this is the bulk of reset's
+   // cost on Azure (~1600 blobs). parallel_for re-throws into try_io on error.
+   const auto names = client_.listBlobs();
+   if ( auto r = parallel_for( names.size(), blob_parallelism(),
+                               [&]( size_t i ) -> Result<> {
+                                  client_.deleteBlob( names[i] );
+                                  return {};
+                               } );
+        !r )
+      throw std::runtime_error( r.error().message );
 }
 
-Result<> AzureBlobSharedState::put( const std::string& key, std::string_view data )
+void AzureBlobSharedState::put_impl( const std::string& key, std::string_view data )
 {
-   return time_op( put_stats_, [&] {
-      std::stringstream stream;
-      stream.write( data.data(), static_cast<std::streamsize>( data.size() ) );
-      client_.uploadStringStream( key, stream );
-   } );
+   std::stringstream stream;
+   stream.write( data.data(), static_cast<std::streamsize>( data.size() ) );
+   client_.uploadStringStream( key, stream );
 }
 
-Result<std::string> AzureBlobSharedState::get( const std::string& key )
+std::string AzureBlobSharedState::get_impl( const std::string& key )
 {
-   return time_op( get_stats_, [&] { return std::move( client_.downloadStringStream( key ) ).str(); } );
+   return std::move( client_.downloadStringStream( key ) ).str();
 }
 
-Result<std::vector<std::string>> AzureBlobSharedState::list( const std::string& prefix )
+std::vector<std::string> AzureBlobSharedState::list_impl( const std::string& prefix )
 {
-   return time_op( list_stats_, [&] {
-      std::vector<std::string> keys;
-      for ( auto& name : client_.listBlobs() ) {
-         if ( name.rfind( prefix, 0 ) == 0 ) keys.push_back( std::move( name ) );
-      }
-      return keys;
-   } );
+   std::vector<std::string> keys;
+   for ( auto& name : client_.listBlobs() ) {
+      if ( name.rfind( prefix, 0 ) == 0 ) keys.push_back( std::move( name ) );
+   }
+   return keys;
 }
 
 Result<> AzureBlobSharedState::put_if_absent( const std::string& key, std::string_view data )
@@ -84,23 +78,19 @@ Result<> AzureBlobSharedState::put_if_match( const std::string& key, std::string
    return {};
 }
 
-Result<BlobWithEtag> AzureBlobSharedState::get_with_etag( const std::string& key )
+BlobWithEtag AzureBlobSharedState::get_with_etag_impl( const std::string& key )
 {
-   return time_op( get_stats_, [&]() -> BlobWithEtag {
-      auto blob = client_.getBlobWithEtag( key );
-      if ( !blob ) throw std::runtime_error( "shared-state key not found: " + key );
-      return BlobWithEtag { std::move( blob->first ), std::move( blob->second ) };
-   } );
+   auto blob = client_.getBlobWithEtag( key );
+   if ( !blob ) throw std::runtime_error( "shared-state key not found: " + key );
+   return BlobWithEtag { std::move( blob->first ), std::move( blob->second ) };
 }
 
-Result<> AzureBlobSharedState::remove( const std::string& key )
+void AzureBlobSharedState::remove_impl( const std::string& key )
 {
-   return time_op( put_stats_, [&] {
-      if ( client_.blobExists( key ) ) client_.deleteBlob( key );
-   } );
+   if ( client_.blobExists( key ) ) client_.deleteBlob( key );
 }
 
-Result<> AzureBlobSharedState::warmup()
+Result<> AzureBlobSharedState::warmup_impl()
 {
    // One throwaway list to establish the HTTPS connection, OAuth token use, and
    // the client's worker-thread pool, so the first real put/get does not pay it.

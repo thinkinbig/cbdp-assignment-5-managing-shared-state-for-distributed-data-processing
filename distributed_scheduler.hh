@@ -34,7 +34,7 @@ namespace detail {
 /// Hybrid aggregate scheduler: local deque, peer steal, shared pending claim.
 /// Templated on the shared-state backend so its ops dispatch statically; only
 /// the three steal hooks are exposed through StealInterface for WorkerP2P.
-template<SharedStateLike S>
+template<AtomicSharedStateLike S>
 class DistributedScheduler : public StealInterface
 {
 public:
@@ -221,7 +221,7 @@ private:
 // header; define it after WorkerP2P is complete.
 #include "worker_p2p.hh"
 
-template<SharedStateLike S>
+template<AtomicSharedStateLike S>
 std::optional<Task> DistributedScheduler<S>::try_steal_tail()
 {
    if ( !p2p_ || peers_.empty() ) return std::nullopt;
